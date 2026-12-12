@@ -1,8 +1,7 @@
- name: Stock Scanner Automation
+name: Stock Scanner Automation
 
 on:
   schedule:
-    # Yeh har roz market hours ke baad (shaam ko 4:00 PM IST = 10:30 UTC) run hoga
     - cron: '30 10 * * *'
   workflow_dispatch:
 
