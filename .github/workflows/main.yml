@@ -2,7 +2,7 @@ name: Stock Scanner Automation
 
 on:
   schedule:
-    # Yeh har roz market hours ke baad (jaise shaam ko 4:00 PM IST) run hoga
+    # Yeh har roz market hours ke baad (shaam ko 4:00 PM IST = 10:30 UTC) run hoga
     - cron: '30 10 * * *'
   workflow_dispatch:
 
@@ -18,14 +18,12 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: - name: Install dependencies
-  run: |
-    python -m pip install --upgrade pip
-    pip install yfinance pandas requests
-
+      - name: Install dependencies
         run: |
+          python -m pip install --upgrade pip
           pip install requests yfinance pandas
 
       - name: Run scanner script
         run: |
           python scanner.py
+          
