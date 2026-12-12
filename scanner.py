@@ -1,104 +1,223 @@
- 
+
 import os
+import io
+import json
+import time
 import requests
-import yfinance as yf
 import pandas as pd
+import yfinance as yf
+
+NSE_URL = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-def scan_stock(symbol):
-    try:
-        stock = yf.Ticker(symbol + ".NS")
-        data = stock.history(period="1y", interval="1d")
+# Approximate market-cap filter, in crore rupees.
+MIN_CAP = 1000
+MAX_CAP = 100000
 
+def get_nse_stocks():
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "text/csv,*/*"
+    }
+
+    response = requests.get(
+        NSE_URL, headers=headers, timeout=30
+    )
+    response.raise_for_status()
+
+    df = pd.read_csv(io.BytesIO(response.content))
+    df.columns = df.columns.str.strip().str.upper()
+
+    df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
+
+    return df["SYMBOL"].dropna().unique().tolist()
+
+
+def check_stock(symbol, data):
+    try:
         if len(data) < 200:
             return None
 
-        info = stock.info
-        market_cap = info.get("marketCap", 0)
-        cap_cr = market_cap / 10000000
-
-        # Small/Mid cap filter
-        if not (1000 <= cap_cr <= 20000):
+        close = data["Close"].dropna()
+        if len(close) < 200:
             return None
 
-        close = data["Close"]
-        open_price = data["Open"]
-        high = data["High"]
-        low = data["Low"]
+        candle = data.iloc[-1]
 
-        current = data.iloc[-1]
-        candle_range = current["High"] - current["Low"]
+        if pd.isna(candle["Open"]) or pd.isna(candle["Close"]):
+            return None
+
+        candle_range = candle["High"] - candle["Low"]
 
         if candle_range <= 0:
             return None
 
         body_percent = (
-            abs(current["Close"] - current["Open"])
+            abs(candle["Close"] - candle["Open"])
             / candle_range
         ) * 100
 
         green_doji = (
-            current["Close"] > current["Open"]
+            candle["Close"] > candle["Open"]
             and body_percent < 8
         )
 
-        high_52 = high.max()
+        if not green_doji:
+            return None
 
-        near_52_high = current["Close"] >= high_52 * 0.85
+        # 52-week high
+        high_52 = data["High"].tail(252).max()
 
-        ema_list = [20, 50, 100, 200]
+        near_high = (
+            candle["Close"] >= high_52 * 0.85
+        )
+
+        if not near_high:
+            return None
+
+        # EMA checks
         matched_emas = []
 
-        for period in ema_list:
-            ema = close.ewm(span=period, adjust=False).mean().iloc[-1]
+        for period in [20, 50, 100, 200]:
+            ema = close.ewm(
+                span=period,
+                adjust=False
+            ).mean().iloc[-1]
 
-            if current["Low"] <= ema <= current["High"]:
+            if candle["Low"] <= ema <= candle["High"]:
                 matched_emas.append(str(period))
 
-        if green_doji and near_52_high and matched_emas:
-            return (
-                f"{symbol} | Price: {current['Close']:.2f} | "
-                f"Market Cap: {cap_cr:.0f} Cr | "
-                f"EMA: {', '.join(matched_emas)}"
-            )
+        if not matched_emas:
+            return None
 
-    except Exception as e:
-        print(symbol, e)
+        return {
+            "symbol": symbol,
+            "price": float(candle["Close"]),
+            "emas": matched_emas,
+            "body": round(body_percent, 2)
+        }
 
-    return None
+    except Exception as error:
+        print("Stock error:", symbol, error)
+        return None
+
+
+def check_market_cap(symbol):
+    try:
+        info = yf.Ticker(symbol + ".NS").get_info()
+        cap = info.get("marketCap")
+
+        if not cap:
+            return False
+
+        cap_cr = cap / 10000000
+
+        return MIN_CAP <= cap_cr <= MAX_CAP
+
+    except Exception:
+        return False
+
+
+def send_telegram(matches):
+    if not BOT_TOKEN or not CHAT_ID:
+        print("Telegram secrets missing!")
+        return
+
+    message = "🚀 MY TRADING PRO\n"
+    message += "NSE DAILY SCANNER\n\n"
+
+    for stock in matches:
+        message += (
+            f"📈 {stock['symbol']}\n"
+            f"Price: ₹{stock['price']:.2f}\n"
+            f"EMA: {', '.join(stock['emas'])}\n"
+            f"Doji Body: {stock['body']}%\n\n"
+        )
+
+    url = (
+        f"https://api.telegram.org/bot"
+        f"{BOT_TOKEN}/sendMessage"
+    )
+
+    response = requests.post(
+        url,
+        data={
+            "chat_id": CHAT_ID,
+            "text": message
+        },
+        timeout=30
+    )
+
+    response.raise_for_status()
 
 
 def run_scanner():
-    with open("stocks.txt", "r") as file:
-        symbols = [
-            line.strip()
-            for line in file
-            if line.strip()
-        ]
+    print("Downloading NSE stock list...")
+
+    symbols = get_nse_stocks()
+
+    print("Total NSE EQ stocks:", len(symbols))
 
     matches = []
+    batch_size = 50
 
-    for symbol in symbols:
-        result = scan_stock(symbol)
-        if result:
-            matches.append(result)
+    for start in range(0, len(symbols), batch_size):
+        batch = symbols[start:start + batch_size]
 
-    if matches and BOT_TOKEN and CHAT_ID:
-        message = "🚀 MY TRADING PRO ALERT\n\n"
-        message += "\n".join(matches)
+        tickers = [s + ".NS" for s in batch]
 
-        requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            data={
-                "chat_id": CHAT_ID,
-                "text": message
-            },
-            timeout=20
+        print(
+            "Scanning:",
+            start + 1,
+            "to",
+            min(start + batch_size, len(symbols))
         )
 
-    print("Scanner completed. Matches:", len(matches))
+        try:
+            prices = yf.download(
+                tickers=tickers,
+                period="1y",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                threads=True,
+                progress=False
+            )
+
+            if prices.empty:
+                continue
+
+            for symbol in batch:
+                ticker = symbol + ".NS"
+
+                try:
+                    if ticker not in prices.columns.get_level_values(0):
+                        continue
+
+                    data = prices[ticker].dropna()
+
+                    result = check_stock(symbol, data)
+
+                    if result and check_market_cap(symbol):
+                        matches.append(result)
+                        print("MATCH:", result)
+
+                except Exception as error:
+                    print(symbol, error)
+
+        except Exception as error:
+            print("Batch error:", error)
+
+        time.sleep(2)
+
+    print("Total matches:", len(matches))
+
+    if matches:
+        send_telegram(matches)
+    else:
+        print("No matching stocks today.")
 
 
 if __name__ == "__main__":
