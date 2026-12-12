@@ -1,4 +1,4 @@
-name: Stock Scanner Automation
+ name: Stock Scanner Automation
 
 on:
   schedule:
