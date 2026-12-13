@@ -1,6 +1,7 @@
+
 name: Stock Scanner Automation
 
-on:
+'on':
   schedule:
     - cron: '30 10 * * *'
   workflow_dispatch:
@@ -8,6 +9,7 @@ on:
 jobs:
   run-scanner:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,9 +22,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests yfinance pandas
+          pip install requests pandas
 
       - name: Run scanner script
         run: |
           python scanner.py
- 
+          
