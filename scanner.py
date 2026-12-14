@@ -16,15 +16,21 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 MIN_CAP = 1000
 MAX_CAP = 100000
 
+ 
 def get_nse_stocks():
+    session = requests.Session()
+
     headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "text/csv,*/*"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+        "Accept": "text/csv,*/*",
+        "Referer": "https://www.nseindia.com/"
     }
 
-    response = requests.get(
-        NSE_URL, headers=headers, timeout=30
-    )
+    session.headers.update(headers)
+
+    session.get("https://www.nseindia.com/", timeout=30)
+
+    response = session.get(NSE_URL, timeout=30)
     response.raise_for_status()
 
     df = pd.read_csv(io.BytesIO(response.content))
@@ -33,6 +39,7 @@ def get_nse_stocks():
     df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
 
     return df["SYMBOL"].dropna().unique().tolist()
+    
 
 
 def check_stock(symbol, data):
