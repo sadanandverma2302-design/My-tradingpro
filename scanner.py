@@ -77,20 +77,32 @@ def check_stock(symbol, data):
         if not near_high:
             return None
 
-        # EMA checks
-        matched_emas = []
+ 
+        # Strong EMA trend checks
+        ema20 = close.ewm(span=20, adjust=False).mean()
+        ema50 = close.ewm(span=50, adjust=False).mean()
+        ema100 = close.ewm(span=100, adjust=False).mean()
+        ema200 = close.ewm(span=200, adjust=False).mean()
 
-        for period in [20, 50, 100, 200]:
-            ema = close.ewm(
-                span=period,
-                adjust=False
-            ).mean().iloc[-1]
+        # EMA alignment
+        strong_ema = (
+            ema20.iloc[-1] > ema50.iloc[-1] >
+            ema100.iloc[-1] > ema200.iloc[-1]
+        )
 
-            if candle["Low"] <= ema <= candle["High"]:
-                matched_emas.append(str(period))
+        # All four EMAs rising
+        ema_rising = (
+            ema20.iloc[-1] > ema20.iloc[-5] and
+            ema50.iloc[-1] > ema50.iloc[-5] and
+            ema100.iloc[-1] > ema100.iloc[-5] and
+            ema200.iloc[-1] > ema200.iloc[-5]
+        )
 
-        if not matched_emas:
+        if not (strong_ema and ema_rising):
             return None
+
+        matched_emas = ["20", "50", "100", "200"]
+        
 
         return {
             "symbol": symbol,
