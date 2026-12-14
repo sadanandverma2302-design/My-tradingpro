@@ -106,7 +106,8 @@ def check_stock(symbol, data):
         if not (strong_ema and ema_rising):
             return None
 
-        # EMA Proximity: Maximum 1%
+       
+        # EMA Proximity: Candle Range + Maximum 1%
         ema_values = {
             "20": ema20.iloc[-1],
             "50": ema50.iloc[-1],
@@ -121,16 +122,24 @@ def check_stock(symbol, data):
             if pd.isna(ema_value) or ema_value <= 0:
                 continue
 
-            distance = (
-                abs(candle["Close"] - ema_value)
-                / ema_value
-            ) * 100
+            low = candle["Low"]
+            high = candle["High"]
 
-            if distance <= 1:
+            if low <= ema_value <= high:
                 matched_emas.append(name)
+
+            else:
+                if ema_value < low:
+                    distance = ((low - ema_value) / ema_value) * 100
+                else:
+                    distance = ((ema_value - high) / ema_value) * 100
+
+                if distance <= 1:
+                    matched_emas.append(name)
 
         if not matched_emas:
             return None
+ 
 
         return {
             "symbol": symbol,
