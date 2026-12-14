@@ -1,7 +1,6 @@
-
+ 
 import os
 import io
-import json
 import time
 import requests
 import pandas as pd
@@ -12,22 +11,20 @@ NSE_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Approximate market-cap filter, in crore rupees.
 MIN_CAP = 1000
 MAX_CAP = 100000
 
- 
+
 def get_nse_stocks():
     session = requests.Session()
 
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0",
         "Accept": "text/csv,*/*",
         "Referer": "https://www.nseindia.com/"
     }
 
     session.headers.update(headers)
-
     session.get("https://www.nseindia.com/", timeout=30)
 
     response = session.get(NSE_URL, timeout=30)
@@ -39,7 +36,6 @@ def get_nse_stocks():
     df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
 
     return df["SYMBOL"].dropna().unique().tolist()
-    
 
 
 def check_stock(symbol, data):
@@ -48,6 +44,7 @@ def check_stock(symbol, data):
             return None
 
         close = data["Close"].dropna()
+
         if len(close) < 200:
             return None
 
@@ -66,6 +63,7 @@ def check_stock(symbol, data):
             / candle_range
         ) * 100
 
+        # Green Doji: Body below 8%
         green_doji = (
             candle["Close"] > candle["Open"]
             and body_percent < 8
@@ -74,30 +72,30 @@ def check_stock(symbol, data):
         if not green_doji:
             return None
 
-        # 52-week high
+        # 52 Week High: Maximum 15% below
         high_52 = data["High"].tail(252).max()
 
-        near_high = (
-            candle["Close"] >= high_52 * 0.85
-        )
+        if pd.isna(high_52) or high_52 <= 0:
+            return None
+
+        near_high = candle["Close"] >= high_52 * 0.85
 
         if not near_high:
             return None
 
- 
-        # Strong EMA trend checks
+        # Calculate EMAs
         ema20 = close.ewm(span=20, adjust=False).mean()
         ema50 = close.ewm(span=50, adjust=False).mean()
         ema100 = close.ewm(span=100, adjust=False).mean()
         ema200 = close.ewm(span=200, adjust=False).mean()
 
-        # EMA alignment
+        # EMA Alignment
         strong_ema = (
             ema20.iloc[-1] > ema50.iloc[-1] >
             ema100.iloc[-1] > ema200.iloc[-1]
         )
 
-        # All four EMAs rising
+        # All four EMAs Rising
         ema_rising = (
             ema20.iloc[-1] > ema20.iloc[-5] and
             ema50.iloc[-1] > ema50.iloc[-5] and
@@ -108,29 +106,31 @@ def check_stock(symbol, data):
         if not (strong_ema and ema_rising):
             return None
 
-       # EMA Proximity: Maximum 1%
-ema_values = {
-    "20": ema20.iloc[-1],
-    "50": ema50.iloc[-1],
-    "100": ema100.iloc[-1],
-    "200": ema200.iloc[-1]
-}
+        # EMA Proximity: Maximum 1%
+        ema_values = {
+            "20": ema20.iloc[-1],
+            "50": ema50.iloc[-1],
+            "100": ema100.iloc[-1],
+            "200": ema200.iloc[-1]
+        }
 
-matched_emas = []
+        matched_emas = []
 
-for name, ema_value in ema_values.items():
-    distance = (
-        abs(candle["Close"] - ema_value)
-        / ema_value
-    ) * 100
+        for name, ema_value in ema_values.items():
 
-    if distance <= 1:
-        matched_emas.append(name)
+            if pd.isna(ema_value) or ema_value <= 0:
+                continue
 
-# At least one EMA must match
-if not matched_emas:
-    return None 
-        
+            distance = (
+                abs(candle["Close"] - ema_value)
+                / ema_value
+            ) * 100
+
+            if distance <= 1:
+                matched_emas.append(name)
+
+        if not matched_emas:
+            return None
 
         return {
             "symbol": symbol,
@@ -156,11 +156,13 @@ def check_market_cap(symbol):
 
         return MIN_CAP <= cap_cr <= MAX_CAP
 
-    except Exception:
+    except Exception as error:
+        print("Market cap error:", symbol, error)
         return False
 
 
 def send_telegram(matches):
+
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram secrets missing!")
         return
@@ -176,10 +178,7 @@ def send_telegram(matches):
             f"Doji Body: {stock['body']}%\n\n"
         )
 
-    url = (
-        f"https://api.telegram.org/bot"
-        f"{BOT_TOKEN}/sendMessage"
-    )
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
     response = requests.post(
         url,
@@ -194,6 +193,7 @@ def send_telegram(matches):
 
 
 def run_scanner():
+
     print("Downloading NSE stock list...")
 
     symbols = get_nse_stocks()
@@ -204,8 +204,8 @@ def run_scanner():
     batch_size = 50
 
     for start in range(0, len(symbols), batch_size):
-        batch = symbols[start:start + batch_size]
 
+        batch = symbols[start:start + batch_size]
         tickers = [s + ".NS" for s in batch]
 
         print(
@@ -229,11 +229,18 @@ def run_scanner():
             if prices.empty:
                 continue
 
+            if not isinstance(prices.columns, pd.MultiIndex):
+                print("Unexpected price data format")
+                continue
+
+            available_tickers = prices.columns.get_level_values(0)
+
             for symbol in batch:
+
                 ticker = symbol + ".NS"
 
                 try:
-                    if ticker not in prices.columns.get_level_values(0):
+                    if ticker not in available_tickers:
                         continue
 
                     data = prices[ticker].dropna()
