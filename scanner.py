@@ -108,7 +108,28 @@ def check_stock(symbol, data):
         if not (strong_ema and ema_rising):
             return None
 
-        matched_emas = ["20", "50", "100", "200"]
+       # EMA Proximity: Maximum 1%
+ema_values = {
+    "20": ema20.iloc[-1],
+    "50": ema50.iloc[-1],
+    "100": ema100.iloc[-1],
+    "200": ema200.iloc[-1]
+}
+
+matched_emas = []
+
+for name, ema_value in ema_values.items():
+    distance = (
+        abs(candle["Close"] - ema_value)
+        / ema_value
+    ) * 100
+
+    if distance <= 1:
+        matched_emas.append(name)
+
+# At least one EMA must match
+if not matched_emas:
+    return None 
         
 
         return {
