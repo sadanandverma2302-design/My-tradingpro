@@ -7,7 +7,7 @@ import requests
 import pandas as pd
 import yfinance as yf
 
-NSE_URL = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+NSE_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
