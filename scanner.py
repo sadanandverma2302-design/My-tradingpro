@@ -9,9 +9,8 @@ import requests
 import pandas as pd
 import yfinance as yf
 
-
 # ==========================================
-# MY TRADING PRO - NSE DAILY SCANNER V2
+# MY TRADING PRO - NSE DAILY SCANNER
 # ==========================================
 
 NSE_URL = (
@@ -22,37 +21,34 @@ NSE_URL = (
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-
-# ==========================================
-# SCANNER SETTINGS
-# ==========================================
-
+# Market Cap: Crore Rupees
 MIN_CAP_CR = 1000
 MAX_CAP_CR = 100000
 
+# Scanner Settings
 DOJI_BODY_LIMIT = 5.0
 EMA_DISTANCE_LIMIT = 1.0
 HIGH_DISTANCE_LIMIT = 15.0
 
-BATCH_SIZE = 50
+# 2 years of trading history
 PRICE_PERIOD = "2y"
+MIN_HISTORY_ROWS = 500
 
-MIN_HISTORY_SESSIONS = 400
-MIN_HISTORY_DAYS = 700
-MIN_52W_SESSIONS = 252
-
+# Data freshness
 MAX_DATA_AGE_DAYS = 7
+
+BATCH_SIZE = 50
 REQUEST_PAUSE_SECONDS = 2
 
 IST = ZoneInfo("Asia/Kolkata")
 
 
-# ==========================================
-# NSE STOCK LIST
-# ==========================================
+def today_ist():
+    return datetime.now(IST).date()
+
 
 def get_nse_stocks():
-    """Download NSE EQ stock list."""
+    """Download NSE EQ stock symbols."""
 
     session = requests.Session()
 
@@ -91,7 +87,7 @@ def get_nse_stocks():
 
     if not required.issubset(stocks.columns):
         raise ValueError(
-            "NSE CSV missing SERIES or SYMBOL"
+            "NSE CSV missing required columns"
         )
 
     stocks = stocks[
@@ -108,24 +104,18 @@ def get_nse_stocks():
     )
 
     if not symbols:
-        raise ValueError("NSE EQ list is empty")
+        raise ValueError("NSE EQ stock list is empty")
 
     return symbols
 
 
-# ==========================================
-# EXTRACT YFINANCE TICKER DATA
-# ==========================================
-
 def get_ticker_data(prices, ticker):
+    """Extract one ticker from batch download."""
 
     if prices is None or prices.empty:
         return None
 
-    if not isinstance(
-        prices.columns,
-        pd.MultiIndex
-    ):
+    if not isinstance(prices.columns, pd.MultiIndex):
         return prices.copy()
 
     level0 = prices.columns.get_level_values(0)
@@ -144,141 +134,75 @@ def get_ticker_data(prices, ticker):
     return None
 
 
-# ==========================================
-# CLEAN DAILY DATA
-# ==========================================
-
-def clean_daily_data(data):
+def get_latest_data_date(data):
+    """Return latest available daily candle date."""
 
     if data is None or data.empty:
         return None
-
-    data = data.copy()
-
-    if isinstance(data.columns, pd.MultiIndex):
-        return None
-
-    data.columns = [
-        str(col).strip().title()
-        for col in data.columns
-    ]
-
-    required = [
-        "Open",
-        "High",
-        "Low",
-        "Close"
-    ]
-
-    if not all(
-        col in data.columns
-        for col in required
-    ):
-        return None
-
-    for col in required:
-        data[col] = pd.to_numeric(
-            data[col],
-            errors="coerce"
-        )
-
-    data = data.dropna(
-        subset=required
-    )
-
-    data = data[
-        (data["Open"] > 0)
-        & (data["High"] > 0)
-        & (data["Low"] > 0)
-        & (data["Close"] > 0)
-    ]
-
-    data = data.sort_index()
-
-    data = data[
-        ~data.index.duplicated(keep="last")
-    ]
-
-    return data if not data.empty else None
-
-
-# ==========================================
-# DATA FRESHNESS CHECK
-# ==========================================
-
-def has_fresh_data(data):
-
-    if data is None or data.empty:
-        return False
-
-    latest_date = pd.Timestamp(
-        data.index[-1]
-    ).date()
-
-    today_ist = datetime.now(IST).date()
-
-    age_days = (
-        today_ist - latest_date
-    ).days
-
-    if age_days < 0:
-        return False
-
-    if age_days > MAX_DATA_AGE_DAYS:
-        return False
-
-    return True
-
-
-# ==========================================
-# TWO YEAR HISTORICAL DATA CHECK
-# ==========================================
-
-def has_two_year_history(data):
-
-    if data is None or data.empty:
-        return False
-
-    if len(data) < MIN_HISTORY_SESSIONS:
-        return False
-
-    first_date = pd.Timestamp(
-        data.index[0]
-    ).date()
-
-    last_date = pd.Timestamp(
-        data.index[-1]
-    ).date()
-
-    history_days = (
-        last_date - first_date
-    ).days
-
-    return history_days >= MIN_HISTORY_DAYS
-
-
-# ==========================================
-# TECHNICAL STOCK FILTER
-# ==========================================
-
-def check_stock(symbol, data):
 
     try:
+        return pd.Timestamp(
+            data.index[-1]
+        ).date()
 
-        data = clean_daily_data(data)
+    except Exception:
+        return None
 
-        if data is None:
-            return None
 
-        if not has_two_year_history(data):
-            print(
-                "INSUFFICIENT 2Y HISTORY:",
-                symbol
-            )
-            return None
+def check_freshness(data):
+    """Check latest data against current IST date."""
 
-        if len(data) < MIN_52W_SESSIONS:
-            return None
+    latest_date = get_latest_data_date(data)
+
+    if latest_date is None:
+        return False, None, None
+
+    current_date = today_ist()
+
+    age_days = (
+        current_date - latest_date
+    ).days
+
+    is_fresh = (
+        0 <= age_days <= MAX_DATA_AGE_DAYS
+    )
+
+    return is_fresh, latest_date, age_days
+
+
+def check_stock(symbol, data):
+    """Apply technical filters."""
+
+    try:
+        required = [
+            "Open",
+            "High",
+            "Low",
+            "Close"
+        ]
+
+        if data is None or data.empty:
+            return None, "Missing price data"
+
+        data = data.copy()
+
+        data.columns = [
+            str(col).strip()
+            for col in data.columns
+        ]
+
+        if not all(
+            col in data.columns
+            for col in required
+        ):
+            return None, "OHLC columns missing"
+
+        data = data.dropna(
+            subset=required
+        ).sort_index()
+
+        if len(data) < MIN_HISTORY_ROWS:
+            return None, "Insufficient 2Y history"
 
         candle = data.iloc[-1]
 
@@ -287,41 +211,31 @@ def check_stock(symbol, data):
         low_price = float(candle["Low"])
         close_price = float(candle["Close"])
 
-        candle_range = (
-            high_price - low_price
-        )
+        candle_range = high_price - low_price
 
         if candle_range <= 0:
-            return None
+            return None, "Invalid candle range"
 
-        # ----------------------------------
-        # GREEN DOJI - MAXIMUM 5%
-        # ----------------------------------
-
+        # Green Doji
         body_percent = (
             abs(close_price - open_price)
             / candle_range
             * 100.0
         )
 
-        if not (
-            close_price > open_price
-            and body_percent <= DOJI_BODY_LIMIT
-        ):
-            return None
+        if close_price <= open_price:
+            return None, "Not a green candle"
 
-        # ----------------------------------
-        # 52 WEEK HIGH FILTER
-        # ----------------------------------
+        if body_percent > DOJI_BODY_LIMIT:
+            return None, "Doji body above 5%"
 
+        # 52-week high
         high_52 = float(
-            data["High"]
-            .tail(MIN_52W_SESSIONS)
-            .max()
+            data["High"].tail(252).max()
         )
 
-        if pd.isna(high_52) or high_52 <= 0:
-            return None
+        if high_52 <= 0:
+            return None, "Invalid 52W high"
 
         distance_from_high = (
             (high_52 - close_price)
@@ -333,47 +247,68 @@ def check_stock(symbol, data):
             distance_from_high < 0
             or distance_from_high > HIGH_DISTANCE_LIMIT
         ):
-            return None
+            return None, "Outside 52W high range"
 
-        # ----------------------------------
-        # EMA 20, 50, 100, 200
-        # PROXIMITY FROM CLOSING PRICE
-        # ----------------------------------
-
+        # EMA calculations
         close = data["Close"].astype(float)
 
-        ema_periods = [20, 50, 100, 200]
+        ema_series = {
+            "20": close.ewm(
+                span=20,
+                adjust=False
+            ).mean(),
+
+            "50": close.ewm(
+                span=50,
+                adjust=False
+            ).mean(),
+
+            "100": close.ewm(
+                span=100,
+                adjust=False
+            ).mean(),
+
+            "200": close.ewm(
+                span=200,
+                adjust=False
+            ).mean(),
+        }
 
         matched_emas = []
 
-        for period in ema_periods:
+        for name, series in ema_series.items():
 
-            ema_value = float(
-                close.ewm(
-                    span=period,
-                    adjust=False
-                ).mean().iloc[-1]
-            )
+            ema_value = float(series.iloc[-1])
 
-            if (
-                pd.isna(ema_value)
-                or ema_value <= 0
-            ):
+            if pd.isna(ema_value) or ema_value <= 0:
                 continue
 
-            distance = (
-                abs(close_price - ema_value)
-                / ema_value
-                * 100.0
-            )
+            if low_price <= ema_value <= high_price:
+                matched_emas.append(name)
+                continue
+
+            if ema_value < low_price:
+                distance = (
+                    (low_price - ema_value)
+                    / ema_value
+                    * 100.0
+                )
+            else:
+                distance = (
+                    (ema_value - high_price)
+                    / ema_value
+                    * 100.0
+                )
 
             if distance <= EMA_DISTANCE_LIMIT:
-                matched_emas.append(str(period))
+                matched_emas.append(name)
 
         if not matched_emas:
-            return None
+            return None, "No EMA near candle"
 
-        return {
+        latest_date = get_latest_data_date(data)
+
+        result = {
             "symbol": symbol,
             "price": round(close_price, 2),
             "emas": matched_emas,
@@ -381,7 +316,10 @@ def check_stock(symbol, data):
             "high_distance": round(
                 distance_from_high, 2
             ),
+            "data_date": str(latest_date),
         }
+
+        return result, "Technical match"
 
     except Exception as error:
 
@@ -391,32 +329,25 @@ def check_stock(symbol, data):
             str(error)
         )
 
-        return None
+        return None, "Calculation error"
 
-
-# ==========================================
-# MARKET CAP FILTER
-# ==========================================
 
 def check_market_cap(symbol):
+    """Get market cap in crore rupees."""
 
     try:
-
         info = yf.Ticker(
             symbol + ".NS"
         ).get_info()
 
         market_cap = info.get("marketCap")
 
-        if market_cap is None:
+        if market_cap is None or market_cap <= 0:
             return False, None, "Market cap unavailable"
 
         market_cap_cr = (
             float(market_cap) / 10000000.0
         )
-
-        if market_cap_cr <= 0:
-            return False, None, "Invalid market cap"
 
         eligible = (
             MIN_CAP_CR
@@ -446,19 +377,14 @@ def check_market_cap(symbol):
         )
 
 
-# ==========================================
-# TELEGRAM NOTIFICATION
-# ==========================================
+def send_telegram(matches, scan_date, latest_date):
 
-def send_telegram(matches):
+    """Send scanner results with data verification."""
 
     if not BOT_TOKEN or not CHAT_ID:
-
         print(
-            "Telegram secrets missing; "
-            "notification not sent."
+            "Telegram secrets missing; notification not sent."
         )
-
         return
 
     url = (
@@ -468,6 +394,10 @@ def send_telegram(matches):
 
     header = (
         "MY TRADING PRO - NSE DAILY SCANNER\n\n"
+        f"Scan Date (IST): {scan_date}\n"
+        f"Latest Market Data: {latest_date}\n"
+        f"Freshness Limit: {MAX_DATA_AGE_DAYS} days\n"
+        "Data Status: FRESH (age within limit)\n\n"
     )
 
     messages = []
@@ -480,16 +410,16 @@ def send_telegram(matches):
             f"Price: Rs {stock['price']:.2f}\n"
             f"Market Cap: Rs "
             f"{stock['market_cap_cr']:.2f} crore\n"
-            f"EMA near close: "
+            f"EMA near candle: "
             f"{', '.join(stock['emas'])}\n"
-            f"Green Doji body: "
-            f"{stock['body']}%\n"
+            f"Green Doji body: {stock['body']}%\n"
             f"Distance from 52W high: "
-            f"{stock['high_distance']}%\n\n"
+            f"{stock['high_distance']}%\n"
+            f"Latest Data Date: "
+            f"{stock['data_date']}\n\n"
         )
 
         if len(current_message) + len(item) > 3800:
-
             messages.append(current_message)
 
             current_message = (
@@ -514,23 +444,16 @@ def send_telegram(matches):
 
         response.raise_for_status()
 
-        result = response.json()
-
-        if not result.get("ok"):
-            raise RuntimeError(
-                "Telegram API rejected message"
-            )
-
     print("Telegram notification sent.")
 
-
-# ==========================================
-# MAIN SCANNER
-# ==========================================
 
 def run_scanner():
 
     print("MY TRADING PRO SCANNER STARTED")
+
+    scan_date = str(today_ist())
+
+    print("Today's Date (IST):", scan_date)
 
     print("Downloading NSE stock list...")
 
@@ -546,12 +469,12 @@ def run_scanner():
     missing_data = 0
     batch_errors = 0
     technical_matches = 0
-
     market_cap_rejected = 0
     market_cap_unavailable = 0
-
     stale_data = 0
     insufficient_history = 0
+
+    all_latest_dates = []
 
     for start in range(
         0,
@@ -595,7 +518,7 @@ def run_scanner():
 
                 missing_data += len(batch)
 
-                print("EMPTY BATCH")
+                print("Empty batch:", start + 1)
 
                 continue
 
@@ -610,72 +533,75 @@ def run_scanner():
                         ticker
                     )
 
-                    data = clean_daily_data(data)
-
-                    if data is None:
+                    if data is None or data.empty:
 
                         missing_data += 1
 
                         print(
-                            "MISSING DATA:",
+                            "Missing price data:",
                             symbol
                         )
 
                         continue
 
-                    # ----------------------------------
-                    # FRESHNESS VALIDATION
-                    # ----------------------------------
+                    data = data.dropna(
+                        how="all"
+                    )
 
-                    if not has_fresh_data(data):
+                    latest_date = (
+                        get_latest_data_date(data)
+                    )
+
+                    if latest_date is None:
+
+                        missing_data += 1
+                        continue
+
+                    all_latest_dates.append(
+                        latest_date
+                    )
+
+                    fresh, latest_date, age_days = (
+                        check_freshness(data)
+                    )
+
+                    if not fresh:
 
                         stale_data += 1
 
                         print(
                             "STALE DATA SKIPPED:",
-                            symbol
+                            symbol,
+                            "Latest:",
+                            latest_date,
+                            "Age:",
+                            age_days
                         )
 
                         continue
 
-                    # ----------------------------------
-                    # TWO YEAR VALIDATION
-                    # ----------------------------------
-
-                    if not has_two_year_history(data):
-
-                        insufficient_history += 1
-
-                        print(
-                            "2Y HISTORY INSUFFICIENT:",
-                            symbol
-                        )
-
-                        continue
-
-                    # ----------------------------------
-                    # TECHNICAL FILTER
-                    # ----------------------------------
-
-                    result = check_stock(
+                    result, reason = check_stock(
                         symbol,
                         data
                     )
 
                     if result is None:
+
+                        if reason == "Insufficient 2Y history":
+                            insufficient_history += 1
+
+                            print(
+                                "2Y HISTORY INSUFFICIENT:",
+                                symbol
+                            )
+
                         continue
 
                     technical_matches += 1
 
-                    # ----------------------------------
-                    # MARKET CAP VALIDATION
-                    # ----------------------------------
-
-                    (
-                        eligible,
-                        market_cap_cr,
-                        reason
-                    ) = check_market_cap(symbol)
+                    eligible, market_cap_cr, cap_reason = (
+                        check_market_cap(symbol)
+                    )
 
                     if market_cap_cr is None:
 
@@ -684,7 +610,7 @@ def run_scanner():
                         print(
                             "MARKET CAP UNAVAILABLE:",
                             symbol,
-                            reason
+                            cap_reason
                         )
 
                         continue
@@ -709,7 +635,7 @@ def run_scanner():
                         print(
                             "CAP REJECTED:",
                             symbol,
-                            reason
+                            cap_reason
                         )
 
                 except Exception as error:
@@ -717,7 +643,7 @@ def run_scanner():
                     missing_data += 1
 
                     print(
-                        "STOCK PROCESSING ERROR:",
+                        "Stock processing error:",
                         symbol,
                         str(error)
                     )
@@ -725,11 +651,10 @@ def run_scanner():
         except Exception as error:
 
             batch_errors += 1
-
             missing_data += len(batch)
 
             print(
-                "BATCH ERROR:",
+                "Batch error:",
                 str(error)
             )
 
@@ -737,36 +662,58 @@ def run_scanner():
             REQUEST_PAUSE_SECONDS
         )
 
-    # ======================================
-    # FINAL SCANNER REPORT
-    # ======================================
+    latest_market_date = (
+        max(all_latest_dates)
+        if all_latest_dates
+        else None
+    )
+
+    if latest_market_date is not None:
+
+        market_age = (
+            today_ist() - latest_market_date
+        ).days
+
+        global_freshness = (
+            "FRESH"
+            if 0 <= market_age <= MAX_DATA_AGE_DAYS
+            else "STALE"
+        )
+
+    else:
+
+        market_age = None
+        global_freshness = "UNAVAILABLE"
 
     print("\n========== SCANNER REPORT ==========")
 
+    print("Scan Date (IST):", scan_date)
+
     print(
-        "Total NSE Stocks:",
-        len(symbols)
+        "Latest Market Data Date:",
+        latest_market_date
     )
 
     print(
-        "Missing Data:",
-        missing_data
+        "Market Data Age (Days):",
+        market_age
     )
 
     print(
-        "Stale Data Skipped:",
-        stale_data
+        "Global Data Freshness:",
+        global_freshness
     )
+
+    print("Total NSE Stocks:", len(symbols))
+    print("Missing Data:", missing_data)
+    print("Stale Data Skipped:", stale_data)
 
     print(
         "Insufficient 2Y History:",
         insufficient_history
     )
 
-    print(
-        "Batch Errors:",
-        batch_errors
-    )
+    print("Batch Errors:", batch_errors)
 
     print(
         "Technical Matches:",
@@ -788,13 +735,13 @@ def run_scanner():
         len(matches)
     )
 
-    # --------------------------------------
-    # SEND TELEGRAM RESULTS
-    # --------------------------------------
-
     if matches:
 
-        send_telegram(matches)
+        send_telegram(
+            matches,
+            scan_date,
+            latest_market_date
+        )
 
     else:
 
@@ -807,11 +754,7 @@ def run_scanner():
     )
 
 
-# ==========================================
-# RUN
-# ==========================================
-
 if __name__ == "__main__":
 
     run_scanner()
-            
+    
