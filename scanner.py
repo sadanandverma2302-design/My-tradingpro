@@ -1,6 +1,10 @@
+
 import os
 import io
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import requests
 import pandas as pd
 import yfinance as yf
@@ -19,16 +23,16 @@ MIN_CAP_CR = 1000
 MAX_CAP_CR = 100000
 
 # Scanner settings
-DOJI_BODY_LIMIT = 8.0          # Green candle body must be below 8% of range
-EMA_DISTANCE_LIMIT = 1.0       # Candle may be within 1% of any one EMA
-HIGH_DISTANCE_LIMIT = 15.0     # Close must be within 15% of 52-week high
+DOJI_BODY_LIMIT = 8.0
+EMA_DISTANCE_LIMIT = 1.0
+HIGH_DISTANCE_LIMIT = 15.0
 BATCH_SIZE = 50
 PRICE_PERIOD = "2y"
 REQUEST_PAUSE_SECONDS = 2
 
 
 def get_nse_stocks():
-    """Download the NSE equity list and keep EQ-series symbols."""
+    """Download NSE equity list and keep EQ-series symbols."""
     session = requests.Session()
     session.headers.update({
         "User-Agent": (
@@ -40,7 +44,6 @@ def get_nse_stocks():
         "Accept-Language": "en-US,en;q=0.9",
     })
 
-    # Establish NSE session before requesting the CSV.
     session.get("https://www.nseindia.com/", timeout=20)
     response = session.get(NSE_URL, timeout=30)
     response.raise_for_status()
@@ -50,10 +53,21 @@ def get_nse_stocks():
 
     required_columns = {"SERIES", "SYMBOL"}
     if not required_columns.issubset(stocks.columns):
-        raise ValueError("NSE equity CSV is missing SERIES or SYMBOL columns")
+        raise ValueError(
+            "NSE equity CSV is missing SERIES or SYMBOL columns"
+        )
 
-    stocks = stocks[stocks["SERIES"].astype(str).str.strip() == "EQ"]
-    symbols = stocks["SYMBOL"].dropna().astype(str).str.strip().unique().tolist()
+    stocks = stocks[
+        stocks["SERIES"].astype(str).str.strip() == "EQ"
+    ]
+    symbols = (
+        stocks["SYMBOL"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .unique()
+        .tolist()
+    )
 
     if not symbols:
         raise ValueError("NSE EQ stock list is empty")
@@ -67,7 +81,6 @@ def get_ticker_data(prices, ticker):
         return None
 
     if not isinstance(prices.columns, pd.MultiIndex):
-        # yfinance may return flat columns when only one ticker is requested.
         return prices.copy()
 
     level0 = prices.columns.get_level_values(0)
@@ -82,58 +95,98 @@ def get_ticker_data(prices, ticker):
     return None
 
 
+def has_fresh_data(data):
+    """Accept only data dated today in India."""
+    if data is None or data.empty:
+        return False
+
+    latest_date = pd.Timestamp(data.index[-1]).date()
+    today_ist = datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    ).date()
+
+    return latest_date == today_ist
+
+
 def check_stock(symbol, data):
     """Apply Doji, 52-week-high and EMA-proximity filters."""
     try:
         required = ["Open", "High", "Low", "Close"]
+
         if data is None or data.empty:
             return None
 
-        # Some yfinance responses may have column labels with extra spaces.
         data = data.copy()
-        data.columns = [str(col).strip() for col in data.columns]
+        data.columns = [
+            str(col).strip() for col in data.columns
+        ]
 
         if not all(column in data.columns for column in required):
             return None
 
-        data = data.dropna(subset=required).sort_index()
+        data = data.dropna(
+            subset=required
+        ).sort_index()
+
         if len(data) < 252:
             return None
 
         candle = data.iloc[-1]
+
         open_price = float(candle["Open"])
         high_price = float(candle["High"])
         low_price = float(candle["Low"])
         close_price = float(candle["Close"])
 
         candle_range = high_price - low_price
+
         if candle_range <= 0:
             return None
 
-        # Green Doji: green candle and body below the configured range percentage.
-        body_percent = abs(close_price - open_price) / candle_range * 100.0
-        if not (close_price > open_price and body_percent < DOJI_BODY_LIMIT):
+        # Green Doji: green candle and body below 8% of range
+        body_percent = (
+            abs(close_price - open_price)
+            / candle_range
+            * 100.0
+        )
+
+        if not (
+            close_price > open_price
+            and body_percent < DOJI_BODY_LIMIT
+        ):
             return None
 
-        # 52-week high based on the latest 252 available daily sessions.
+        # 52-week high from latest 252 sessions
         high_52 = float(data["High"].tail(252).max())
+
         if pd.isna(high_52) or high_52 <= 0:
             return None
 
-        distance_from_high = (high_52 - close_price) / high_52 * 100.0
+        distance_from_high = (
+            (high_52 - close_price) / high_52 * 100.0
+        )
+
         if distance_from_high > HIGH_DISTANCE_LIMIT:
             return None
 
         close = data["Close"].astype(float)
+
         ema_series = {
-            "20": close.ewm(span=20, adjust=False).mean(),
-            "50": close.ewm(span=50, adjust=False).mean(),
-            "100": close.ewm(span=100, adjust=False).mean(),
-            "200": close.ewm(span=200, adjust=False).mean(),
+            "20": close.ewm(
+                span=20, adjust=False
+            ).mean(),
+            "50": close.ewm(
+                span=50, adjust=False
+            ).mean(),
+            "100": close.ewm(
+                span=100, adjust=False
+            ).mean(),
+            "200": close.ewm(
+                span=200, adjust=False
+            ).mean(),
         }
 
         matched_emas = []
-        rising_emas = []
 
         for name, series in ema_series.items():
             ema_value = float(series.iloc[-1])
@@ -141,20 +194,23 @@ def check_stock(symbol, data):
             if pd.isna(ema_value) or ema_value <= 0:
                 continue
 
-            # EMA is either inside the candle range or no more than 1% outside it.
+            # EMA inside candle range
             if low_price <= ema_value <= high_price:
                 matched_emas.append(name)
             else:
                 if ema_value < low_price:
-                    distance = (low_price - ema_value) / ema_value * 100.0
+                    distance = (
+                        (low_price - ema_value)
+                        / ema_value * 100.0
+                    )
                 else:
-                    distance = (ema_value - high_price) / ema_value * 100.0
+                    distance = (
+                        (ema_value - high_price)
+                        / ema_value * 100.0
+                    )
 
                 if distance <= EMA_DISTANCE_LIMIT:
                     matched_emas.append(name)
-
-            if len(series) >= 5 and series.iloc[-1] > series.iloc[-5]:
-                rising_emas.append(name)
 
         if not matched_emas:
             return None
@@ -163,20 +219,22 @@ def check_stock(symbol, data):
             "symbol": symbol,
             "price": round(close_price, 2),
             "emas": matched_emas,
-            "rising_emas": rising_emas,
             "body": round(body_percent, 2),
             "high_distance": round(distance_from_high, 2),
         }
 
     except Exception as error:
-        print("Stock calculation error:", symbol, str(error))
+        print(
+            "Stock calculation error:",
+            symbol,
+            str(error)
+        )
         return None
 
 
 def check_market_cap(symbol):
     """
-    Return (is_eligible, market_cap_crore, reason).
-    Yahoo Finance marketCap is assumed to be in INR for NSE .NS symbols.
+    Return eligibility, market cap in crore and reason.
     """
     try:
         info = yf.Ticker(symbol + ".NS").get_info()
@@ -186,7 +244,10 @@ def check_market_cap(symbol):
             return False, None, "Market cap unavailable"
 
         market_cap_cr = float(market_cap) / 10000000.0
-        eligible = MIN_CAP_CR <= market_cap_cr <= MAX_CAP_CR
+
+        eligible = (
+            MIN_CAP_CR <= market_cap_cr <= MAX_CAP_CR
+        )
 
         if eligible:
             return True, round(market_cap_cr, 2), "Within range"
@@ -203,7 +264,10 @@ def send_telegram(matches):
         print("Telegram secrets missing; notification not sent.")
         return
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = (
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    )
+
     header = "MY TRADING PRO - NSE DAILY SCANNER\n\n"
     messages = []
     current_message = header
@@ -212,16 +276,20 @@ def send_telegram(matches):
         item = (
             f"{stock['symbol']}\n"
             f"Price: Rs {stock['price']:.2f}\n"
-            f"Market Cap: Rs {stock['market_cap_cr']:.2f} crore\n"
-            f"EMA near candle: {', '.join(stock['emas'])}\n"
-            f"Rising EMA: {', '.join(stock['rising_emas']) or 'None'}\n"
+            f"Market Cap: Rs "
+            f"{stock['market_cap_cr']:.2f} crore\n"
+            f"EMA near candle: "
+            f"{', '.join(stock['emas'])}\n"
             f"Green Doji body: {stock['body']}%\n"
-            f"Distance from 52W high: {stock['high_distance']}%\n\n"
+            f"Distance from 52W high: "
+            f"{stock['high_distance']}%\n\n"
         )
 
         if len(current_message) + len(item) > 3800:
             messages.append(current_message)
-            current_message = "MY TRADING PRO - Continued\n\n"
+            current_message = (
+                "MY TRADING PRO - Continued\n\n"
+            )
 
         current_message += item
 
@@ -231,7 +299,10 @@ def send_telegram(matches):
     for message in messages:
         response = requests.post(
             url,
-            data={"chat_id": CHAT_ID, "text": message},
+            data={
+                "chat_id": CHAT_ID,
+                "text": message
+            },
             timeout=30,
         )
         response.raise_for_status()
@@ -241,7 +312,9 @@ def send_telegram(matches):
 
 def run_scanner():
     print("Downloading NSE stock list...")
+
     symbols = get_nse_stocks()
+
     print("Total NSE EQ stocks:", len(symbols))
 
     matches = []
@@ -250,10 +323,13 @@ def run_scanner():
     technical_matches = 0
     market_cap_rejected = 0
     market_cap_unavailable = 0
+    stale_data = 0
 
     for start in range(0, len(symbols), BATCH_SIZE):
         batch = symbols[start:start + BATCH_SIZE]
-        tickers = [symbol + ".NS" for symbol in batch]
+        tickers = [
+            symbol + ".NS" for symbol in batch
+        ]
 
         print(
             "Scanning:",
@@ -283,21 +359,39 @@ def run_scanner():
                 ticker = symbol + ".NS"
 
                 try:
-                    data = get_ticker_data(prices, ticker)
+                    data = get_ticker_data(
+                        prices, ticker
+                    )
 
                     if data is None or data.empty:
                         missing_data += 1
-                        print("Missing price data:", symbol)
+                        print(
+                            "Missing price data:",
+                            symbol
+                        )
                         continue
 
                     data = data.dropna(how="all")
+
+                    # Skip stale or outdated daily data
+                    if not has_fresh_data(data):
+                        stale_data += 1
+                        print(
+                            "STALE DATA SKIPPED:",
+                            symbol
+                        )
+                        continue
+
                     result = check_stock(symbol, data)
 
                     if result is None:
                         continue
 
                     technical_matches += 1
-                    eligible, market_cap_cr, reason = check_market_cap(symbol)
+
+                    eligible, market_cap_cr, reason = (
+                        check_market_cap(symbol)
+                    )
 
                     if market_cap_cr is None:
                         market_cap_unavailable += 1
@@ -315,11 +409,20 @@ def run_scanner():
                         print("FINAL MATCH:", result)
                     else:
                         market_cap_rejected += 1
-                        print("CAP REJECTED:", result, "|", reason)
+                        print(
+                            "CAP REJECTED:",
+                            result,
+                            "|",
+                            reason
+                        )
 
                 except Exception as error:
                     missing_data += 1
-                    print("Stock processing error:", symbol, str(error))
+                    print(
+                        "Stock processing error:",
+                        symbol,
+                        str(error)
+                    )
 
         except Exception as error:
             batch_errors += 1
@@ -331,6 +434,7 @@ def run_scanner():
     print("\n========== SCANNER REPORT ==========")
     print("Total NSE Stocks:", len(symbols))
     print("Missing Data:", missing_data)
+    print("Stale Data Skipped:", stale_data)
     print("Batch Errors:", batch_errors)
     print("Technical Matches:", technical_matches)
     print("Market Cap Rejected:", market_cap_rejected)
@@ -347,4 +451,4 @@ def run_scanner():
 
 if __name__ == "__main__":
     run_scanner()
-            
+    
