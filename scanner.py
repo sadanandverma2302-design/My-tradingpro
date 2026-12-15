@@ -331,17 +331,15 @@ def run_scanner():
 
                     data = data.dropna(how="all")
 
-                    result = check_stock(symbol, data)
+                                         result = check_stock(symbol, data)
 
                     if result:
-
                         technical_matches += 1
 
                         if check_market_cap(symbol):
                             matches.append(result)
                             print("MATCH:", result)
-
-                                                else:
+                        else:
                             cap_rejected += 1
                             print("CAP REJECTED:", result)
 
