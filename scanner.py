@@ -328,10 +328,9 @@ def run_scanner():
                         missing_data += 1
                         print("Missing data:", symbol)
                         continue
-
                     data = data.dropna(how="all")
 
-                                         result = check_stock(symbol, data)
+                    result = check_stock(symbol, data)
 
                     if result:
                         technical_matches += 1
@@ -342,6 +341,7 @@ def run_scanner():
                         else:
                             cap_rejected += 1
                             print("CAP REJECTED:", result)
+                     
 
                 except Exception as error:
                     missing_data += 1
