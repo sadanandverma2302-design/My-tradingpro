@@ -37,17 +37,17 @@ def get_nse_stocks():
 
     return df["SYMBOL"].dropna().unique().tolist()
 
-
+ 
 def check_stock(symbol, data):
     try:
+        if len(data) < 252:
+            return None
+
+        close = data["Close"].dropna()
+
+        if len(close) < 252:
+            return None
          
-if len(data) < 252:
-    return None
-
-close = data["Close"].dropna()
-
-if len(close) < 252:
-    return None
  
 
         candle = data.iloc[-1]
