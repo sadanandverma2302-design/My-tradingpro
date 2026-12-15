@@ -15,7 +15,7 @@ MIN_CAP = 1000
 MAX_CAP = 100000
 
 
- def get_nse_stocks():
+def get_nse_stocks():
     session = requests.Session()
 
     headers = {
