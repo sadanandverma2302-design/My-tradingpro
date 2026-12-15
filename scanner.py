@@ -18,16 +18,26 @@ MAX_CAP = 100000
 def get_nse_stocks():
     session = requests.Session()
 
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "text/csv,*/*",
-        "Referer": "https://www.nseindia.com/"
+         headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/csv,application/csv,*/*",
+        "Referer": "https://www.nseindia.com/",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "keep-alive"
     }
 
     session.headers.update(headers)
-    session.get("https://www.nseindia.com/", timeout=30)
 
-    response = session.get(NSE_URL, timeout=30)
+    session.get(
+        "https://www.nseindia.com/",
+        timeout=20
+    )
+
+    response = session.get(
+        NSE_URL,
+        timeout=30
+    )
+
     response.raise_for_status()
 
     df = pd.read_csv(io.BytesIO(response.content))
