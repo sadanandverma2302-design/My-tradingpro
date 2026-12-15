@@ -341,9 +341,9 @@ def run_scanner():
                             matches.append(result)
                             print("MATCH:", result)
 
-                        else:
-    cap_rejected += 1
-    print("CAP REJECTED:", result)
+                                                else:
+                            cap_rejected += 1
+                            print("CAP REJECTED:", result)
 
                 except Exception as error:
                     missing_data += 1
