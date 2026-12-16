@@ -678,3 +678,12 @@ def run_scanner():
 
                     technical_matches += 1
                     
+                    except Exception as e:
+                        missing_data += 1
+                        print("STOCK ERROR:", exchange, symbol, str(e))
+
+            except Exception as e:
+                print("BATCH DOWNLOAD ERROR:", str(e))
+                missing_data += len(batch)
+                continue
+                
