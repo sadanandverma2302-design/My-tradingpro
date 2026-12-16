@@ -630,6 +630,7 @@ def run_scanner():
                 time.sleep(REQUEST_PAUSE_SECONDS)
                 continue
 
+             
             for record in batch:
                 symbol = record["symbol"]
                 ticker = record["ticker"]
@@ -649,7 +650,6 @@ def run_scanner():
                         print("MISSING LATEST DATE:", exchange, symbol)
                         continue
 
-                     
                     all_latest_dates.append(latest_date)
 
                     fresh, latest_date, age_days = check_freshness(data)
@@ -677,13 +677,13 @@ def run_scanner():
                         continue
 
                     technical_matches += 1
-                    
-                    except Exception as e:
-                        missing_data += 1
-                        print("STOCK ERROR:", exchange, symbol, str(e))
 
-            except Exception as e:
-                print("BATCH DOWNLOAD ERROR:", str(e))
-                missing_data += len(batch)
-                continue
-                
+                except Exception as e:
+                    missing_data += 1
+                    print("STOCK ERROR:", exchange, symbol, str(e))
+
+        except Exception as e:
+            print("BATCH DOWNLOAD ERROR:", str(e))
+            missing_data += len(batch)
+            continue
+            
