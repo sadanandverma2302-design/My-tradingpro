@@ -649,6 +649,7 @@ def run_scanner():
                         print("MISSING LATEST DATE:", exchange, symbol)
                         continue
 
+                     
                     all_latest_dates.append(latest_date)
 
                     fresh, latest_date, age_days = check_freshness(data)
@@ -662,7 +663,7 @@ def run_scanner():
                         )
                         continue
 
-                                         result, reason = check_stock(
+                    result, reason = check_stock(
                         symbol, data, exchange, ticker
                     )
 
@@ -676,3 +677,4 @@ def run_scanner():
                         continue
 
                     technical_matches += 1
+                    
