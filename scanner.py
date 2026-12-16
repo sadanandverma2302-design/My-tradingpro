@@ -1,49 +1,55 @@
-import os
 import io
+import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import requests
 import pandas as pd
+import requests
 import yfinance as yf
 
 
 # ==========================================================
-# MY TRADING PRO - NSE DAILY SCANNER
-# Complete scanner with 2-year history validation
+# MY TRADING PRO - NSE + BSE DAILY SCANNER
+# Full scanner: 2Y history, freshness, Doji, 52W high, EMA,
+# market-cap filter and optional Telegram report.
 # ==========================================================
 
-NSE_URL = (
-    "https://nsearchives.nseindia.com/"
-    "content/equities/EQUITY_L.csv"
+NSE_URLS = [
+    "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+    "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+]
+
+BSE_BHAVCOPY_URL = (
+    "https://www.bseindia.com/download/BhavCopy/Equity/"
+    "BhavCopy_BSE_CM_0_0_0_{date}_F_0000.CSV"
 )
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Market capitalization in crore rupees
+# Market capitalization (crore INR)
 MIN_CAP_CR = 1000
 MAX_CAP_CR = 100000
 
-# Technical scanner settings
+# Technical rules
 DOJI_BODY_LIMIT = 5.0
 EMA_DISTANCE_LIMIT = 1.0
 HIGH_DISTANCE_LIMIT = 15.0
 
-# Historical data settings
+# History and freshness
 PRICE_PERIOD = "2y"
 MIN_HISTORY_CALENDAR_DAYS = 700
 MIN_HISTORY_ROWS = 450
 MIN_EMA_ROWS = 200
-
-# Data freshness
 MAX_DATA_AGE_DAYS = 7
 
-# Download settings
+# Download controls
 BATCH_SIZE = 50
 REQUEST_PAUSE_SECONDS = 2
 DOWNLOAD_TIMEOUT_SECONDS = 60
+DOWNLOAD_RETRIES = 2
+SINGLE_TICKER_PAUSE_SECONDS = 0.25
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -52,7 +58,7 @@ def today_ist():
     return datetime.now(IST).date()
 
 
-def _session_with_headers():
+def make_session():
     session = requests.Session()
     session.headers.update({
         "User-Agent": (
@@ -72,31 +78,26 @@ def _session_with_headers():
 
 
 def get_nse_stocks(session):
-    """Return NSE EQ records with symbol, ticker, ISIN and exchange."""
+    """Download NSE EQ list and return normalized instrument records."""
+    last_error = None
 
     try:
         warm = session.get("https://www.nseindia.com/", timeout=20)
         print("NSE homepage warm-up HTTP:", warm.status_code)
-    except requests.RequestException as error:
-        print("NSE homepage warm-up warning:", str(error))
+    except requests.RequestException as exc:
+        print("NSE homepage warm-up warning:", exc)
 
-    urls = [
-        "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
-        "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
-    ]
-
-    last_error = None
-    for url in urls:
+    for url in NSE_URLS:
         try:
             response = session.get(url, timeout=30)
             print("NSE equity CSV HTTP:", response.status_code, url)
             response.raise_for_status()
 
             frame = pd.read_csv(io.BytesIO(response.content))
-            frame.columns = frame.columns.str.strip().str.upper()
+            frame.columns = [str(c).strip().upper() for c in frame.columns]
 
             if not {"SERIES", "SYMBOL"}.issubset(frame.columns):
-                raise ValueError("NSE CSV missing SERIES or SYMBOL")
+                raise ValueError("NSE CSV missing SERIES or SYMBOL columns")
 
             frame = frame[
                 frame["SERIES"].astype(str).str.strip().str.upper() == "EQ"
@@ -108,14 +109,17 @@ def get_nse_stocks(session):
 
             records = []
             for _, row in frame.iterrows():
-                symbol = str(row["SYMBOL"]).strip()
+                symbol = str(row.get("SYMBOL", "")).strip()
                 if not symbol or symbol.lower() == "nan":
                     continue
+
+                raw_isin = row.get(isin_col, "") if isin_col else ""
                 isin = (
-                    str(row[isin_col]).strip()
-                    if isin_col and pd.notna(row[isin_col])
+                    str(raw_isin).strip()
+                    if pd.notna(raw_isin) and str(raw_isin).lower() != "nan"
                     else ""
                 )
+
                 records.append({
                     "symbol": symbol,
                     "ticker": symbol + ".NS",
@@ -129,51 +133,80 @@ def get_nse_stocks(session):
             print("NSE EQ symbols downloaded:", len(records))
             return records
 
-        except Exception as error:
-            last_error = error
-            print("NSE equity source failed:", str(error))
+        except Exception as exc:
+            last_error = exc
+            print("NSE equity source failed:", str(exc))
 
     raise RuntimeError(f"NSE equity list unavailable: {last_error}")
 
 
+def read_bse_bhavcopy(content):
+    """
+    Read BSE bhavcopy defensively.
+    Some downloads contain preamble/format changes, so locate the real
+    header row instead of assuming it is always the first line.
+    """
+    raw_text = content.decode("utf-8-sig", errors="replace")
+    lines = raw_text.splitlines()
+
+    header_index = None
+    for index, line in enumerate(lines[:40]):
+        normalized = line.replace('"', "").replace(" ", "").lower()
+        if (
+            "fininstrmid" in normalized
+            and "isin" in normalized
+            and "tckrsymb" in normalized
+        ):
+            header_index = index
+            break
+
+    if header_index is not None:
+        frame = pd.read_csv(
+            io.StringIO("\n".join(lines[header_index:])),
+            dtype=str,
+            engine="python",
+            on_bad_lines="skip",
+        )
+    else:
+        # Fallback for a normal CSV whose header uses a different layout.
+        frame = pd.read_csv(
+            io.BytesIO(content),
+            dtype=str,
+            engine="python",
+            on_bad_lines="skip",
+        )
+
+    frame.columns = [str(c).strip().replace("\ufeff", "") for c in frame.columns]
+    return frame
+
+
 def get_bse_stocks(session):
     """
-    Build a BSE equity universe from the latest available official BSE
-    daily equity bhavcopy. This includes scrips present in that bhavcopy;
-    it is not a guaranteed complete master of currently listed scrips.
+    Build the BSE universe from the latest available daily equity bhavcopy.
+    It is not represented as a complete official active-listing master.
     """
-
     today = today_ist()
     last_error = None
 
     for offset in range(0, 15):
-        day = today - pd.Timedelta(days=offset)
-        day_text = pd.Timestamp(day).strftime("%Y%m%d")
-        url = (
-            "https://www.bseindia.com/download/BhavCopy/Equity/"
-            f"BhavCopy_BSE_CM_0_0_0_{day_text}_F_0000.CSV"
-        )
+        day = today - timedelta(days=offset)
+        date_text = day.strftime("%Y%m%d")
+        url = BSE_BHAVCOPY_URL.format(date=date_text)
 
         try:
             response = session.get(url, timeout=30)
-            if response.status_code != 200:
+            if response.status_code != 200 or len(response.content) < 100:
                 continue
 
-            if len(response.content) < 100:
-                continue
-
-            frame = pd.read_csv(io.BytesIO(response.content))
-            frame.columns = frame.columns.str.strip()
-
+            frame = read_bse_bhavcopy(response.content)
             required = {"FinInstrmId", "ISIN", "TckrSymb"}
-            if not required.issubset(frame.columns):
+
+            if not required.issubset(set(frame.columns)):
                 raise ValueError(
-                    "BSE bhavcopy columns not recognized: "
-                    + ", ".join(frame.columns[:12].astype(str))
+                    "BSE columns not recognized: "
+                    + ", ".join(frame.columns[:15].astype(str))
                 )
 
-            # BSE equity bhavcopy contains cash-market scrips.
-            # Retain valid six-digit BSE security codes.
             frame["FinInstrmId"] = pd.to_numeric(
                 frame["FinInstrmId"], errors="coerce"
             )
@@ -185,30 +218,38 @@ def get_bse_stocks(session):
 
             records = []
             for _, row in frame.iterrows():
-                code = str(int(row["FinInstrmId"]))
-                symbol = str(row["TckrSymb"]).strip()
-                isin = str(row["ISIN"]).strip()
+                code = str(int(float(row["FinInstrmId"])))
+                raw_symbol = row.get("TckrSymb", "")
+                raw_isin = row.get("ISIN", "")
 
-                if not code or code == "0":
-                    continue
+                symbol = (
+                    str(raw_symbol).strip()
+                    if pd.notna(raw_symbol) and str(raw_symbol).lower() != "nan"
+                    else code
+                )
+                isin = (
+                    str(raw_isin).strip()
+                    if pd.notna(raw_isin) and str(raw_isin).lower() != "nan"
+                    else ""
+                )
 
                 records.append({
-                    "symbol": symbol if symbol and symbol.lower() != "nan" else code,
+                    "symbol": symbol,
                     "ticker": code + ".BO",
                     "exchange": "BSE",
-                    "isin": isin if isin.lower() != "nan" else "",
+                    "isin": isin,
                 })
 
             if records:
                 print(
-                    "BSE bhavcopy date:", day_text,
+                    "BSE bhavcopy date:", date_text,
                     "BSE equity scrips:", len(records)
                 )
                 return records
 
-        except Exception as error:
-            last_error = error
-            print("BSE bhavcopy attempt failed:", day_text, str(error))
+        except Exception as exc:
+            last_error = exc
+            print("BSE bhavcopy attempt failed:", date_text, str(exc))
 
     raise RuntimeError(
         "Could not retrieve recent BSE equity bhavcopy. "
@@ -217,9 +258,8 @@ def get_bse_stocks(session):
 
 
 def get_stock_universe():
-    """Combine NSE and BSE; prefer NSE ticker for duplicate ISINs."""
-
-    session = _session_with_headers()
+    """Combine NSE and BSE, preferring NSE for duplicate ISINs."""
+    session = make_session()
     nse_records = get_nse_stocks(session)
     bse_records = get_bse_stocks(session)
 
@@ -227,7 +267,7 @@ def get_stock_universe():
     seen_isins = set()
     seen_tickers = set()
 
-    # Add NSE first, so dual-listed companies use the NSE price series once.
+    # NSE first: dual-listed companies use the NSE ticker once.
     for record in nse_records + bse_records:
         isin = record["isin"]
         ticker = record["ticker"]
@@ -246,32 +286,27 @@ def get_stock_universe():
     print("BSE bhavcopy EQ scrips:", len(bse_records))
     print("Combined unique instruments:", len(combined))
     print(
-        "Note: BSE universe is based on scrips in latest available "
-        "daily bhavcopy, not a guaranteed full active listing master."
+        "Note: BSE universe comes from the latest available daily bhavcopy; "
+        "it is not a guaranteed complete active listing master."
     )
-
     return combined
 
 
 def normalize_price_data(data):
-    """Clean OHLC data and normalize its date index."""
-
+    """Clean OHLC data and normalize the date index."""
     if data is None or data.empty:
         return None
 
     data = data.copy()
-
-    # Flatten accidental one-level column indexes, if present.
     if isinstance(data.columns, pd.MultiIndex):
         return None
 
     data.columns = [str(col).strip().title() for col in data.columns]
-
     required = ["Open", "High", "Low", "Close"]
+
     if not all(col in data.columns for col in required):
         return None
 
-    # Remove timezone while preserving the daily date.
     try:
         index = pd.to_datetime(data.index)
         if getattr(index, "tz", None) is not None:
@@ -289,36 +324,29 @@ def normalize_price_data(data):
 
     if data.empty:
         return None
-
     return data
 
 
 def get_ticker_data(prices, ticker):
-    """Extract one ticker from either yfinance MultiIndex layout."""
-
+    """Extract one ticker from yfinance MultiIndex or single-ticker output."""
     if prices is None or prices.empty:
         return None
 
     if not isinstance(prices.columns, pd.MultiIndex):
-        # A single ticker download may return ordinary OHLC columns.
         return normalize_price_data(prices)
 
     for level in range(prices.columns.nlevels):
         try:
-            values = prices.columns.get_level_values(level)
-            if ticker in values:
+            if ticker in prices.columns.get_level_values(level):
                 extracted = prices.xs(
-                    ticker,
-                    axis=1,
-                    level=level,
-                    drop_level=True
+                    ticker, axis=1, level=level, drop_level=True
                 )
 
                 if isinstance(extracted.columns, pd.MultiIndex):
-                    # If another level remains, keep the OHLC field level.
+                    # Keep the remaining field names (Open/High/Low/Close).
                     extracted.columns = [
-                        col[-1] if isinstance(col, tuple) else col
-                        for col in extracted.columns
+                        item[-1] if isinstance(item, tuple) else item
+                        for item in extracted.columns
                     ]
 
                 return normalize_price_data(extracted)
@@ -328,10 +356,63 @@ def get_ticker_data(prices, ticker):
     return None
 
 
+def download_one_ticker(ticker):
+    """Fallback download for a ticker missing from a batch result."""
+    for attempt in range(DOWNLOAD_RETRIES + 1):
+        try:
+            data = yf.download(
+                tickers=ticker,
+                period=PRICE_PERIOD,
+                interval="1d",
+                auto_adjust=True,
+                progress=False,
+                threads=False,
+                timeout=DOWNLOAD_TIMEOUT_SECONDS,
+            )
+            cleaned = normalize_price_data(data)
+            if cleaned is not None and not cleaned.empty:
+                return cleaned
+        except Exception as exc:
+            print(
+                "SINGLE TICKER DOWNLOAD ERROR:",
+                ticker, "attempt", attempt + 1, str(exc)
+            )
+
+        if attempt < DOWNLOAD_RETRIES:
+            time.sleep(2 * (attempt + 1))
+
+    return None
+
+
+def download_batch(tickers):
+    """Retry batch download and return its result, if available."""
+    for attempt in range(DOWNLOAD_RETRIES + 1):
+        try:
+            prices = yf.download(
+                tickers=tickers,
+                period=PRICE_PERIOD,
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                threads=False,
+                progress=False,
+                timeout=DOWNLOAD_TIMEOUT_SECONDS,
+            )
+            if prices is not None and not prices.empty:
+                return prices
+            print("EMPTY BATCH DOWNLOAD, attempt:", attempt + 1)
+        except Exception as exc:
+            print("BATCH DOWNLOAD ERROR, attempt:", attempt + 1, str(exc))
+
+        if attempt < DOWNLOAD_RETRIES:
+            time.sleep(3 * (attempt + 1))
+
+    return None
+
+
 def get_latest_data_date(data):
     if data is None or data.empty:
         return None
-
     try:
         return pd.Timestamp(data.index[-1]).date()
     except Exception:
@@ -340,26 +421,14 @@ def get_latest_data_date(data):
 
 def check_freshness(data):
     latest_date = get_latest_data_date(data)
-
     if latest_date is None:
         return False, None, None
 
     age_days = (today_ist() - latest_date).days
-    is_fresh = 0 <= age_days <= MAX_DATA_AGE_DAYS
-
-    return is_fresh, latest_date, age_days
+    return 0 <= age_days <= MAX_DATA_AGE_DAYS, latest_date, age_days
 
 
 def check_two_year_history(data):
-    """
-    Require both:
-    - at least 700 calendar days between first and latest valid candle
-    - at least 450 valid daily OHLC rows
-
-    This avoids treating a short history as two years while allowing
-    for exchange holidays and missing occasional sessions.
-    """
-
     if data is None or data.empty:
         return False, 0, 0, None, None
 
@@ -372,13 +441,11 @@ def check_two_year_history(data):
         rows >= MIN_HISTORY_ROWS
         and calendar_days >= MIN_HISTORY_CALENDAR_DAYS
     )
-
     return enough, rows, calendar_days, first_date, latest_date
 
 
 def check_stock(symbol, data, exchange, ticker):
-    """Apply daily candle, 52-week high and EMA filters."""
-
+    """Apply 2Y history, green Doji, 52-week-high and EMA filters."""
     if data is None or data.empty:
         return None, "Missing price data"
 
@@ -389,7 +456,6 @@ def check_stock(symbol, data, exchange, ticker):
     enough, rows, span_days, first_date, latest_date = (
         check_two_year_history(data)
     )
-
     if not enough:
         return (
             None,
@@ -401,7 +467,6 @@ def check_stock(symbol, data, exchange, ticker):
         return None, "Insufficient data for EMA"
 
     candle = data.iloc[-1]
-
     open_price = float(candle["Open"])
     high_price = float(candle["High"])
     low_price = float(candle["Low"])
@@ -411,36 +476,26 @@ def check_stock(symbol, data, exchange, ticker):
     if candle_range <= 0 or close_price <= 0:
         return None, "Invalid candle range or close"
 
-    # Green daily Doji: small real body and close above open.
-    body_percent = (
-        abs(close_price - open_price) / candle_range * 100.0
-    )
+    body_percent = abs(close_price - open_price) / candle_range * 100.0
 
     if close_price <= open_price:
         return None, "Not a green candle"
-
     if body_percent > DOJI_BODY_LIMIT:
         return None, "Doji body above 5%"
 
-    # 52-week high based on the latest 252 daily sessions.
+    # Latest 252 available daily sessions.
     high_52 = float(data["High"].tail(252).max())
-
     if high_52 <= 0:
         return None, "Invalid 52W high"
 
-    distance_from_high = (
-        (high_52 - close_price) / high_52 * 100.0
-    )
-
+    distance_from_high = (high_52 - close_price) / high_52 * 100.0
     if (
         distance_from_high < 0
         or distance_from_high > HIGH_DISTANCE_LIMIT
     ):
         return None, "Outside 52W high range"
 
-    # EMA values use daily adjusted closing prices from yfinance.
     close = data["Close"].astype(float)
-
     ema_periods = [20, 50, 100, 200]
     matched_emas = []
     ema_values = {}
@@ -454,16 +509,14 @@ def check_stock(symbol, data, exchange, ticker):
         if pd.isna(ema_value) or ema_value <= 0:
             continue
 
-        # Proximity is measured against closing price (not candle range).
         distance = abs(close_price - ema_value) / ema_value * 100.0
-
         if distance <= EMA_DISTANCE_LIMIT:
             matched_emas.append(str(period))
 
     if not matched_emas:
         return None, "No EMA within 1% of close"
 
-    result = {
+    return {
         "symbol": symbol,
         "exchange": exchange,
         "ticker": ticker,
@@ -475,31 +528,26 @@ def check_stock(symbol, data, exchange, ticker):
         "data_date": str(latest_date),
         "history_rows": rows,
         "history_calendar_days": span_days,
-    }
-
-    return result, "Technical match"
+    }, "Technical match"
 
 
 def check_market_cap(ticker):
-    """Get market capitalization in crore rupees."""
-
+    """Return market cap in crore INR using Yahoo Finance metadata."""
     try:
         info = yf.Ticker(ticker).get_info()
         market_cap = info.get("marketCap")
 
-        if market_cap is None or market_cap <= 0:
+        if market_cap is None or float(market_cap) <= 0:
             return False, None, "Market cap unavailable"
 
         market_cap_cr = float(market_cap) / 10000000.0
-        eligible = MIN_CAP_CR <= market_cap_cr <= MAX_CAP_CR
-
-        if eligible:
+        if MIN_CAP_CR <= market_cap_cr <= MAX_CAP_CR:
             return True, round(market_cap_cr, 2), "Within range"
 
         return False, round(market_cap_cr, 2), "Outside range"
 
-    except Exception as error:
-        return False, None, "Lookup error: " + str(error)
+    except Exception as exc:
+        return False, None, "Lookup error: " + str(exc)
 
 
 def send_telegram_report(
@@ -517,13 +565,11 @@ def send_telegram_report(
     batch_errors,
 ):
     """Send a result or no-match summary to Telegram."""
-
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram secrets missing; notification not sent.")
         return
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
     header = (
         "MY TRADING PRO - NSE + BSE DAILY SCANNER\n\n"
         f"Scan Date (IST): {scan_date}\n"
@@ -562,7 +608,6 @@ def send_telegram_report(
             if len(current_message) + len(item) > 3800:
                 messages.append(current_message)
                 current_message = "MY TRADING PRO - Continued\n\n"
-
             current_message += item
 
     if current_message.strip():
@@ -575,11 +620,12 @@ def send_telegram_report(
             timeout=30,
         )
         response.raise_for_status()
-
         payload = response.json()
+
         if not payload.get("ok"):
             raise RuntimeError(
-                "Telegram API returned an unsuccessful response"
+                "Telegram API returned an unsuccessful response: "
+                + str(payload)
             )
 
     print("Telegram report sent.")
@@ -591,7 +637,8 @@ def run_scanner():
 
     print("Downloading NSE and BSE equity universes...")
     universe = get_stock_universe()
-    print("Total unique instruments:", len(universe))
+    total_stocks = len(universe)
+    print("Total unique instruments:", total_stocks)
 
     matches = []
     missing_data = 0
@@ -603,90 +650,6 @@ def run_scanner():
     insufficient_history = 0
     all_latest_dates = []
 
-    for start in range(0, len(universe), BATCH_SIZE):
+    for start in range(0, total_stocks, BATCH_SIZE):
         batch = universe[start:start + BATCH_SIZE]
-        tickers = [record["ticker"] for record in batch]
-
-        print(
-            f"Scanning instruments: {start + 1} to "
-            f"{min(start + BATCH_SIZE, len(universe))}"
-        )
-
-        try:
-            prices = yf.download(
-                tickers=tickers,
-                period=PRICE_PERIOD,
-                interval="1d",
-                group_by="ticker",
-                auto_adjust=True,
-                threads=False,
-                progress=False,
-                timeout=DOWNLOAD_TIMEOUT_SECONDS,
-            )
-
-            if prices is None or prices.empty:
-                missing_data += len(batch)
-                print("EMPTY BATCH:", start + 1)
-                time.sleep(REQUEST_PAUSE_SECONDS)
-                continue
-
-             
-            for record in batch:
-                symbol = record["symbol"]
-                ticker = record["ticker"]
-                exchange = record["exchange"]
-
-                try:
-                    data = get_ticker_data(prices, ticker)
-
-                    if data is None or data.empty:
-                        missing_data += 1
-                        print("MISSING PRICE DATA:", exchange, symbol, ticker)
-                        continue
-
-                    latest_date = get_latest_data_date(data)
-                    if latest_date is None:
-                        missing_data += 1
-                        print("MISSING LATEST DATE:", exchange, symbol)
-                        continue
-
-                    all_latest_dates.append(latest_date)
-
-                    fresh, latest_date, age_days = check_freshness(data)
-                    if not fresh:
-                        stale_data += 1
-                        print(
-                            "STALE DATA SKIPPED:",
-                            exchange, symbol,
-                            "Latest:", latest_date,
-                            "Age:", age_days,
-                        )
-                        continue
-
-                    result, reason = check_stock(
-                        symbol, data, exchange, ticker
-                    )
-
-                    if result is None:
-                        if reason.startswith("Insufficient 2Y history"):
-                            insufficient_history += 1
-                            print(
-                                "2Y HISTORY INSUFFICIENT:",
-                                exchange, symbol, reason
-                            )
-                        continue
-
-                    technical_matches += 1
-
-                except Exception as e:
-                    missing_data += 1
-                    print("STOCK ERROR:", exchange, symbol, str(e))
-
-        except Exception as e:
-            print("BATCH DOWNLOAD ERROR:", str(e))
-            missing_data += len(batch)
-            continue
-            
-if __name__ == "__main__":
-    run_scanner()
-    
+        tickers = [record["ticker"] for record in b 
