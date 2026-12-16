@@ -687,3 +687,6 @@ def run_scanner():
             missing_data += len(batch)
             continue
             
+if __name__ == "__main__":
+    run_scanner()
+    
