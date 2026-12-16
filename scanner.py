@@ -52,9 +52,7 @@ def today_ist():
     return datetime.now(IST).date()
 
 
-def get_nse_stocks():
-    """Download all NSE EQ symbols."""
-
+def _session_with_headers():
     session = requests.Session()
     session.headers.update({
         "User-Agent": (
@@ -62,41 +60,197 @@ def get_nse_stocks():
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Accept": "text/csv,application/csv,*/*",
-        "Referer": "https://www.nseindia.com/",
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "text/csv,application/csv,*/*;q=0.8"
+        ),
+        "Referer": "https://www.bseindia.com/",
         "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "keep-alive",
     })
+    return session
 
-    home = session.get("https://www.nseindia.com/", timeout=20)
-    home.raise_for_status()
 
-    response = session.get(NSE_URL, timeout=30)
-    response.raise_for_status()
+def get_nse_stocks(session):
+    """Return NSE EQ records with symbol, ticker, ISIN and exchange."""
 
-    stocks = pd.read_csv(io.BytesIO(response.content))
-    stocks.columns = stocks.columns.str.strip().str.upper()
+    try:
+        warm = session.get("https://www.nseindia.com/", timeout=20)
+        print("NSE homepage warm-up HTTP:", warm.status_code)
+    except requests.RequestException as error:
+        print("NSE homepage warm-up warning:", str(error))
 
-    required = {"SERIES", "SYMBOL"}
-    if not required.issubset(stocks.columns):
-        raise ValueError("NSE CSV missing SERIES or SYMBOL column")
-
-    stocks = stocks[
-        stocks["SERIES"].astype(str).str.strip().str.upper() == "EQ"
+    urls = [
+        "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+        "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
     ]
 
-    symbols = (
-        stocks["SYMBOL"]
-        .dropna()
-        .astype(str)
-        .str.strip()
-        .unique()
-        .tolist()
+    last_error = None
+    for url in urls:
+        try:
+            response = session.get(url, timeout=30)
+            print("NSE equity CSV HTTP:", response.status_code, url)
+            response.raise_for_status()
+
+            frame = pd.read_csv(io.BytesIO(response.content))
+            frame.columns = frame.columns.str.strip().str.upper()
+
+            if not {"SERIES", "SYMBOL"}.issubset(frame.columns):
+                raise ValueError("NSE CSV missing SERIES or SYMBOL")
+
+            frame = frame[
+                frame["SERIES"].astype(str).str.strip().str.upper() == "EQ"
+            ]
+
+            isin_col = next(
+                (col for col in frame.columns if "ISIN" in col), None
+            )
+
+            records = []
+            for _, row in frame.iterrows():
+                symbol = str(row["SYMBOL"]).strip()
+                if not symbol or symbol.lower() == "nan":
+                    continue
+                isin = (
+                    str(row[isin_col]).strip()
+                    if isin_col and pd.notna(row[isin_col])
+                    else ""
+                )
+                records.append({
+                    "symbol": symbol,
+                    "ticker": symbol + ".NS",
+                    "exchange": "NSE",
+                    "isin": isin,
+                })
+
+            if not records:
+                raise ValueError("NSE EQ list is empty")
+
+            print("NSE EQ symbols downloaded:", len(records))
+            return records
+
+        except Exception as error:
+            last_error = error
+            print("NSE equity source failed:", str(error))
+
+    raise RuntimeError(f"NSE equity list unavailable: {last_error}")
+
+
+def get_bse_stocks(session):
+    """
+    Build a BSE equity universe from the latest available official BSE
+    daily equity bhavcopy. This includes scrips present in that bhavcopy;
+    it is not a guaranteed complete master of currently listed scrips.
+    """
+
+    today = today_ist()
+    last_error = None
+
+    for offset in range(0, 15):
+        day = today - pd.Timedelta(days=offset)
+        day_text = pd.Timestamp(day).strftime("%Y%m%d")
+        url = (
+            "https://www.bseindia.com/download/BhavCopy/Equity/"
+            f"BhavCopy_BSE_CM_0_0_0_{day_text}_F_0000.CSV"
+        )
+
+        try:
+            response = session.get(url, timeout=30)
+            if response.status_code != 200:
+                continue
+
+            if len(response.content) < 100:
+                continue
+
+            frame = pd.read_csv(io.BytesIO(response.content))
+            frame.columns = frame.columns.str.strip()
+
+            required = {"FinInstrmId", "ISIN", "TckrSymb"}
+            if not required.issubset(frame.columns):
+                raise ValueError(
+                    "BSE bhavcopy columns not recognized: "
+                    + ", ".join(frame.columns[:12].astype(str))
+                )
+
+            # BSE equity bhavcopy contains cash-market scrips.
+            # Retain valid six-digit BSE security codes.
+            frame["FinInstrmId"] = pd.to_numeric(
+                frame["FinInstrmId"], errors="coerce"
+            )
+            frame = frame.dropna(subset=["FinInstrmId"])
+            frame = frame[
+                (frame["FinInstrmId"] >= 100000)
+                & (frame["FinInstrmId"] <= 999999)
+            ]
+
+            records = []
+            for _, row in frame.iterrows():
+                code = str(int(row["FinInstrmId"]))
+                symbol = str(row["TckrSymb"]).strip()
+                isin = str(row["ISIN"]).strip()
+
+                if not code or code == "0":
+                    continue
+
+                records.append({
+                    "symbol": symbol if symbol and symbol.lower() != "nan" else code,
+                    "ticker": code + ".BO",
+                    "exchange": "BSE",
+                    "isin": isin if isin.lower() != "nan" else "",
+                })
+
+            if records:
+                print(
+                    "BSE bhavcopy date:", day_text,
+                    "BSE equity scrips:", len(records)
+                )
+                return records
+
+        except Exception as error:
+            last_error = error
+            print("BSE bhavcopy attempt failed:", day_text, str(error))
+
+    raise RuntimeError(
+        "Could not retrieve recent BSE equity bhavcopy. "
+        f"Last error: {last_error}"
     )
 
-    if not symbols:
-        raise ValueError("NSE EQ stock list is empty")
 
-    return symbols
+def get_stock_universe():
+    """Combine NSE and BSE; prefer NSE ticker for duplicate ISINs."""
+
+    session = _session_with_headers()
+    nse_records = get_nse_stocks(session)
+    bse_records = get_bse_stocks(session)
+
+    combined = []
+    seen_isins = set()
+    seen_tickers = set()
+
+    # Add NSE first, so dual-listed companies use the NSE price series once.
+    for record in nse_records + bse_records:
+        isin = record["isin"]
+        ticker = record["ticker"]
+
+        if isin and isin in seen_isins:
+            continue
+        if ticker in seen_tickers:
+            continue
+
+        combined.append(record)
+        seen_tickers.add(ticker)
+        if isin:
+            seen_isins.add(isin)
+
+    print("NSE unique EQ stocks:", len(nse_records))
+    print("BSE bhavcopy EQ scrips:", len(bse_records))
+    print("Combined unique instruments:", len(combined))
+    print(
+        "Note: BSE universe is based on scrips in latest available "
+        "daily bhavcopy, not a guaranteed full active listing master."
+    )
+
+    return combined
 
 
 def normalize_price_data(data):
@@ -222,7 +376,7 @@ def check_two_year_history(data):
     return enough, rows, calendar_days, first_date, latest_date
 
 
-def check_stock(symbol, data):
+def check_stock(symbol, data, exchange, ticker):
     """Apply daily candle, 52-week high and EMA filters."""
 
     if data is None or data.empty:
@@ -311,6 +465,8 @@ def check_stock(symbol, data):
 
     result = {
         "symbol": symbol,
+        "exchange": exchange,
+        "ticker": ticker,
         "price": round(close_price, 2),
         "emas": matched_emas,
         "ema_values": ema_values,
@@ -324,11 +480,11 @@ def check_stock(symbol, data):
     return result, "Technical match"
 
 
-def check_market_cap(symbol):
+def check_market_cap(ticker):
     """Get market capitalization in crore rupees."""
 
     try:
-        info = yf.Ticker(symbol + ".NS").get_info()
+        info = yf.Ticker(ticker).get_info()
         market_cap = info.get("marketCap")
 
         if market_cap is None or market_cap <= 0:
@@ -369,11 +525,11 @@ def send_telegram_report(
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
     header = (
-        "MY TRADING PRO - NSE DAILY SCANNER\n\n"
+        "MY TRADING PRO - NSE + BSE DAILY SCANNER\n\n"
         f"Scan Date (IST): {scan_date}\n"
         f"Latest Market Data: {latest_market_date}\n"
         f"Global Data Freshness: {global_freshness}\n\n"
-        f"Total NSE EQ Stocks: {total_stocks}\n"
+        f"Total Unique NSE + BSE Instruments: {total_stocks}\n"
         f"Insufficient 2Y History: {insufficient_history}\n"
         f"Technical Matches: {technical_matches}\n"
         f"Market Cap Rejected: {market_cap_rejected}\n"
@@ -392,7 +548,8 @@ def send_telegram_report(
     else:
         for stock in matches:
             item = (
-                f"{stock['symbol']}\n"
+                f"{stock['exchange']}: {stock['symbol']}\n"
+                f"Yahoo Ticker: {stock['ticker']}\n"
                 f"Price: Rs {stock['price']:.2f}\n"
                 f"Market Cap: Rs {stock['market_cap_cr']:.2f} crore\n"
                 f"EMA within 1%: {', '.join(stock['emas'])}\n"
@@ -429,16 +586,14 @@ def send_telegram_report(
 
 
 def run_scanner():
-    print("MY TRADING PRO SCANNER STARTED")
+    print("MY TRADING PRO NSE + BSE SCANNER STARTED")
     scan_date = str(today_ist())
-    print("Today's Date (IST):", scan_date)
-    print("Downloading NSE stock list...")
 
-    symbols = get_nse_stocks()
-    print("Total NSE EQ Stocks:", len(symbols))
+    print("Downloading NSE and BSE equity universes...")
+    universe = get_stock_universe()
+    print("Total unique instruments:", len(universe))
 
     matches = []
-
     missing_data = 0
     batch_errors = 0
     technical_matches = 0
@@ -448,13 +603,13 @@ def run_scanner():
     insufficient_history = 0
     all_latest_dates = []
 
-    for start in range(0, len(symbols), BATCH_SIZE):
-        batch = symbols[start:start + BATCH_SIZE]
-        tickers = [symbol + ".NS" for symbol in batch]
+    for start in range(0, len(universe), BATCH_SIZE):
+        batch = universe[start:start + BATCH_SIZE]
+        tickers = [record["ticker"] for record in batch]
 
         print(
-            f"Scanning: {start + 1} to "
-            f"{min(start + BATCH_SIZE, len(symbols))}"
+            f"Scanning instruments: {start + 1} to "
+            f"{min(start + BATCH_SIZE, len(universe))}"
         )
 
         try:
@@ -475,21 +630,23 @@ def run_scanner():
                 time.sleep(REQUEST_PAUSE_SECONDS)
                 continue
 
-            for symbol in batch:
-                ticker = symbol + ".NS"
+            for record in batch:
+                symbol = record["symbol"]
+                ticker = record["ticker"]
+                exchange = record["exchange"]
 
                 try:
                     data = get_ticker_data(prices, ticker)
 
                     if data is None or data.empty:
                         missing_data += 1
-                        print("MISSING PRICE DATA:", symbol)
+                        print("MISSING PRICE DATA:", exchange, symbol, ticker)
                         continue
 
                     latest_date = get_latest_data_date(data)
                     if latest_date is None:
                         missing_data += 1
-                        print("MISSING LATEST DATE:", symbol)
+                        print("MISSING LATEST DATE:", exchange, symbol)
                         continue
 
                     all_latest_dates.append(latest_date)
@@ -499,103 +656,16 @@ def run_scanner():
                         stale_data += 1
                         print(
                             "STALE DATA SKIPPED:",
-                            symbol,
+                            exchange, symbol,
                             "Latest:", latest_date,
                             "Age:", age_days,
                         )
                         continue
 
-                    result, reason = check_stock(symbol, data)
+                    result, reason = check_stock(
+                        symbol, data, exchange, ticker
+                    )
 
                     if result is None:
                         if reason.startswith("Insufficient 2Y history"):
-                            insufficient_history += 1
-                            print("2Y HISTORY INSUFFICIENT:", symbol, reason)
-                        continue
-
-                    technical_matches += 1
-
-                    eligible, market_cap_cr, cap_reason = (
-                        check_market_cap(symbol)
-                    )
-
-                    if market_cap_cr is None:
-                        market_cap_unavailable += 1
-                        print(
-                            "MARKET CAP UNAVAILABLE:",
-                            symbol,
-                            cap_reason,
-                        )
-                        continue
-
-                    result["market_cap_cr"] = market_cap_cr
-
-                    if eligible:
-                        matches.append(result)
-                        print("FINAL MATCH:", result)
-                    else:
-                        market_cap_rejected += 1
-                        print("CAP REJECTED:", symbol, cap_reason)
-
-                except Exception as error:
-                    missing_data += 1
-                    print("STOCK PROCESSING ERROR:", symbol, str(error))
-
-        except Exception as error:
-            batch_errors += 1
-            missing_data += len(batch)
-            print("BATCH ERROR:", str(error))
-
-        time.sleep(REQUEST_PAUSE_SECONDS)
-
-    latest_market_date = (
-        max(all_latest_dates) if all_latest_dates else None
-    )
-
-    if latest_market_date is not None:
-        market_age = (today_ist() - latest_market_date).days
-        global_freshness = (
-            "FRESH"
-            if 0 <= market_age <= MAX_DATA_AGE_DAYS
-            else "STALE"
-        )
-    else:
-        market_age = None
-        global_freshness = "UNAVAILABLE"
-
-    print("\n========== SCANNER REPORT ==========")
-    print("Scan Date (IST):", scan_date)
-    print("Latest Market Data Date:", latest_market_date)
-    print("Market Data Age (Days):", market_age)
-    print("Global Data Freshness:", global_freshness)
-    print("Total NSE Stocks:", len(symbols))
-    print("Missing Data:", missing_data)
-    print("Stale Data Skipped:", stale_data)
-    print("Insufficient 2Y History:", insufficient_history)
-    print("Batch Errors:", batch_errors)
-    print("Technical Matches:", technical_matches)
-    print("Market Cap Rejected:", market_cap_rejected)
-    print("Market Cap Unavailable:", market_cap_unavailable)
-    print("Final Matches:", len(matches))
-
-    send_telegram_report(
-        matches=matches,
-        scan_date=scan_date,
-        latest_market_date=latest_market_date,
-        global_freshness=global_freshness,
-        total_stocks=len(symbols),
-        insufficient_history=insufficient_history,
-        technical_matches=technical_matches,
-        market_cap_rejected=market_cap_rejected,
-        market_cap_unavailable=market_cap_unavailable,
-        missing_data=missing_data,
-        stale_data=stale_data,
-        batch_errors=batch_errors,
-    )
-
-    print("MY TRADING PRO SCANNER COMPLETED")
-
-
-if __name__ == "__main__":
-    run_scanner()
-    
+                    
