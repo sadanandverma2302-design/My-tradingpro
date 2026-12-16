@@ -666,6 +666,11 @@ def run_scanner():
                         symbol, data, exchange, ticker
                     )
 
-                    if result is None:
+                                        if result is None:
                         if reason.startswith("Insufficient 2Y history"):
-                    
+                            insufficient_history += 1
+                            print(
+                                "2Y HISTORY INSUFFICIENT:",
+                                exchange, symbol, reason
+                            )
+                        continue 
