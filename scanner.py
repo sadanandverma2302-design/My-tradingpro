@@ -653,3 +653,86 @@ def run_scanner():
     for start in range(0, total_stocks, BATCH_SIZE):
         batch = universe[start:start + BATCH_SIZE]
         tickers = [record["ticker"] for record in batch] 
+            for record in batch:
+                symbol = record["symbol"]
+                ticker = record["ticker"]
+                exchange = record["exchange"]
+
+                try:
+                    data = get_ticker_data(prices, ticker)
+
+                    if data is None or data.empty:
+                        missing_data += 1
+                        print("MISSING PRICE DATA:", exchange, symbol)
+                        continue
+
+                    fresh, latest_date, age_days = check_freshness(data)
+
+                    if not fresh:
+                        stale_data += 1
+                        continue
+
+                    all_latest_dates.append(latest_date)
+
+                    result, reason = check_stock(
+                        symbol, data, exchange, ticker
+                    )
+
+                    if result is None:
+                        if reason.startswith("Insufficient 2Y history"):
+                            insufficient_history += 1
+                        continue
+
+                    technical_matches += 1
+
+                    cap_ok, cap_cr, cap_reason = check_market_cap(ticker)
+
+                    if cap_cr is None:
+                        market_cap_unavailable += 1
+                        continue
+
+                    if not cap_ok:
+                        market_cap_rejected += 1
+                        continue
+
+                    result["market_cap_cr"] = cap_cr
+                    matches.append(result)
+
+                except Exception as e:
+                    missing_data += 1
+                    print("STOCK ERROR:", exchange, symbol, str(e))
+
+        except Exception as e:
+            batch_errors += 1
+            print("BATCH DOWNLOAD ERROR:", str(e))
+
+        time.sleep(REQUEST_PAUSE_SECONDS)
+
+    latest_market_date = (
+        max(all_latest_dates) if all_latest_dates else None
+    )
+
+    global_freshness = (
+        "FRESH" if latest_market_date and
+        (today_ist() - latest_market_date).days <= MAX_DATA_AGE_DAYS
+        else "STALE / UNAVAILABLE"
+    )
+
+    send_telegram_report(
+        matches,
+        scan_date,
+        str(latest_market_date),
+        global_freshness,
+        total_stocks,
+        insufficient_history,
+        technical_matches,
+        market_cap_rejected,
+        market_cap_unavailable,
+        missing_data,
+        stale_data,
+        batch_errors,
+    )
+
+
+if __name__ == "__main__":
+    run_scanner()
