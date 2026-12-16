@@ -652,4 +652,4 @@ def run_scanner():
 
     for start in range(0, total_stocks, BATCH_SIZE):
         batch = universe[start:start + BATCH_SIZE]
-        tickers = [record["ticker"] for record in b 
+        tickers = [record["ticker"] for record in batch] 
