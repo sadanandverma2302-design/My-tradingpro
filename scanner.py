@@ -631,7 +631,8 @@ def send_telegram_report(
     print("Telegram report sent.")
 
 
- def run_scanner():
+  
+def run_scanner():
     print("MY TRADING PRO NSE + BSE SCANNER STARTED")
     scan_date = str(today_ist())
 
@@ -649,17 +650,34 @@ def send_telegram_report(
     stale_data = 0
     insufficient_history = 0
     all_latest_dates = []
+
     for start in range(0, total_stocks, BATCH_SIZE):
         batch = universe[start:start + BATCH_SIZE]
         tickers = [record["ticker"] for record in batch]
 
-        for record in batch:
-            symbol = record["symbol"]
-            ticker = record["ticker"]
-            exchange = record["exchange"]
+        try:
+            prices = download_batch(tickers)
 
-            try:
-                data = get_ticker_data(prices, ticker)
+            if prices is None or prices.empty:
+                batch_errors += 1
+                print("BATCH DOWNLOAD FAILED; using individual downloads.")
+
+            for record in batch:
+                symbol = record["symbol"]
+                ticker = record["ticker"]
+                exchange = record["exchange"]
+
+                try:
+                    data = (
+                        get_ticker_data(prices, ticker)
+                        if prices is not None else None
+                    )
+
+                    if data is None or data.empty:
+                        data = download_one_ticker(ticker)
+                        if data is not None:
+                            time.sleep(SINGLE_TICKER_PAUSE_SECONDS)
+
                     if data is None or data.empty:
                         missing_data += 1
                         print("MISSING PRICE DATA:", exchange, symbol)
@@ -669,6 +687,7 @@ def send_telegram_report(
 
                     if not fresh:
                         stale_data += 1
+                        print("STALE DATA:", exchange, symbol)
                         continue
 
                     all_latest_dates.append(latest_date)
@@ -688,6 +707,7 @@ def send_telegram_report(
 
                     if cap_cr is None:
                         market_cap_unavailable += 1
+                        print("MARKET CAP UNAVAILABLE:", exchange, symbol)
                         continue
 
                     if not cap_ok:
@@ -697,13 +717,13 @@ def send_telegram_report(
                     result["market_cap_cr"] = cap_cr
                     matches.append(result)
 
-                except Exception as e:
+                except Exception as exc:
                     missing_data += 1
-                    print("STOCK ERROR:", exchange, symbol, str(e))
+                    print("STOCK ERROR:", exchange, symbol, str(exc))
 
-        except Exception as e:
+        except Exception as exc:
             batch_errors += 1
-            print("BATCH DOWNLOAD ERROR:", str(e))
+            print("BATCH PROCESSING ERROR:", str(exc))
 
         time.sleep(REQUEST_PAUSE_SECONDS)
 
@@ -712,15 +732,16 @@ def send_telegram_report(
     )
 
     global_freshness = (
-        "FRESH" if latest_market_date and
-        (today_ist() - latest_market_date).days <= MAX_DATA_AGE_DAYS
+        "FRESH"
+        if latest_market_date is not None
+        and (today_ist() - latest_market_date).days <= MAX_DATA_AGE_DAYS
         else "STALE / UNAVAILABLE"
     )
 
     send_telegram_report(
         matches,
         scan_date,
-        str(latest_market_date),
+        str(latest_market_date) if latest_market_date else "Unavailable",
         global_freshness,
         total_stocks,
         insufficient_history,
@@ -735,3 +756,4 @@ def send_telegram_report(
 
 if __name__ == "__main__":
     run_scanner()
+    
