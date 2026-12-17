@@ -11,8 +11,8 @@ import requests
 import yfinance as yf
 
 # ==========================================================
-# MY TRADING PRO - NSE + BSE DAILY SCANNER
-# Daily data | 2Y history | Green Doji <= 5%
+# MY TRADING PRO - NSE DAILY SCANNER
+# Daily data | 2Y history | Custom Green balanced-wick candle (3 body sizes allowed)
 # Within 15% of 52-week high | Any EMA 20/50/100/200 within 1%
 # Market cap: Rs 1,000-1,00,000 crore | Telegram report
 # ==========================================================
@@ -22,17 +22,12 @@ NSE_URLS = [
     "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
     "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
 ]
-BSE_BHAVCOPY_URL = (
-    "https://www.bseindia.com/download/BhavCopy/Equity/"
-    "BhavCopy_BSE_CM_0_0_0_{date}_F_0000.CSV"
-)
-
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 MIN_CAP_CR = 1000
 MAX_CAP_CR = 100000
-DOJI_BODY_LIMIT = 5.0
+DOJI_WICK_RATIO_MAX = 1.5  # wicks may differ by up to 50%; body size is unrestricted
 EMA_DISTANCE_LIMIT = 1.0
 HIGH_DISTANCE_LIMIT = 15.0
 PRICE_PERIOD = "2y"
@@ -62,16 +57,20 @@ def today_ist():
 
 
 def make_session():
-    s = requests.Session()
-    s.headers.update({
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/csv,text/plain,*/*",
-        "Referer": "https://www.bseindia.com/",
+    # Prefer browser-like TLS fingerprint; fall back to standard requests.
+    try:
+        from curl_cffi import requests as browser_requests
+        session = browser_requests.Session(impersonate="chrome")
+    except Exception:
+        session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/csv,application/json,text/plain,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.nseindia.com/",
+        "Origin": "https://www.nseindia.com",
     })
-    return s
+    return session
 
 
 def clean_text(value):
@@ -83,117 +82,39 @@ def clean_text(value):
 
 def get_nse_stocks(session):
     last_error = None
-    try:
-        session.get("https://www.nseindia.com/", timeout=20)
-    except requests.RequestException as exc:
-        log.warning("NSE warm-up failed: %s", exc)
-
+    # Warm up NSE cookies before requesting the equity master file.
+    for home in ("https://www.nseindia.com/", "https://www.nseindia.com/market-data/live-equity-market"):
+        try:
+            session.get(home, timeout=25)
+        except Exception as exc:
+            log.warning("NSE warm-up failed: %s", exc)
     for url in NSE_URLS:
         try:
-            r = session.get(url, timeout=30)
-            r.raise_for_status()
-            df = pd.read_csv(io.BytesIO(r.content))
+            response = session.get(url, timeout=40)
+            response.raise_for_status()
+            df = pd.read_csv(io.BytesIO(response.content))
             df.columns = [str(c).strip().upper() for c in df.columns]
             if not {"SERIES", "SYMBOL"}.issubset(df.columns):
                 raise ValueError("NSE CSV missing SERIES/SYMBOL")
             df = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
             isin_col = next((c for c in df.columns if "ISIN" in c), None)
-            out = []
+            stocks = []
             for _, row in df.iterrows():
                 symbol = clean_text(row.get("SYMBOL"))
-                if not symbol:
-                    continue
-                out.append({
-                    "symbol": symbol,
-                    "ticker": symbol + ".NS",
-                    "exchange": "NSE",
-                    "isin": clean_text(row.get(isin_col, "")) if isin_col else "",
-                })
-            if not out:
+                if symbol:
+                    stocks.append({"symbol": symbol, "ticker": symbol + ".NS",
+                                   "exchange": "NSE",
+                                   "isin": clean_text(row.get(isin_col, "")) if isin_col else ""})
+            if not stocks:
                 raise ValueError("NSE EQ list is empty")
-            log.info("NSE EQ instruments: %d", len(out))
-            return out
+            log.info("NSE EQ instruments: %d", len(stocks))
+            return stocks
         except Exception as exc:
             last_error = exc
             log.warning("NSE source failed %s: %s", url, exc)
-    raise RuntimeError(f"NSE list unavailable: {last_error}")
+    raise RuntimeError(f"NSE list unavailable; NSE may block GitHub Actions: {last_error}")
 
 
-def parse_bse_bhavcopy(content):
-    text = content.decode("utf-8-sig", errors="replace")
-    lines = text.splitlines()
-    header = None
-    for i, line in enumerate(lines[:40]):
-        normalized = line.replace('"', "").replace(" ", "").lower()
-        if "fininstrmid" in normalized and "isin" in normalized:
-            header = i
-            break
-    source = "\n".join(lines[header:]) if header is not None else text
-    return pd.read_csv(io.StringIO(source), dtype=str, engine="python",
-                        on_bad_lines="skip")
-
-
-def get_bse_stocks(session):
-    last_error = None
-    for offset in range(15):
-        day = today_ist() - timedelta(days=offset)
-        date_text = day.strftime("%Y%m%d")
-        url = BSE_BHAVCOPY_URL.format(date=date_text)
-        try:
-            r = session.get(url, timeout=30)
-            if r.status_code != 200 or len(r.content) < 100:
-                continue
-            df = parse_bse_bhavcopy(r.content)
-            df.columns = [str(c).strip().replace("\ufeff", "") for c in df.columns]
-            required = {"FinInstrmId", "ISIN", "TckrSymb"}
-            if not required.issubset(df.columns):
-                raise ValueError("BSE bhavcopy columns not recognized")
-
-            ids = pd.to_numeric(df["FinInstrmId"], errors="coerce")
-            df = df[ids.between(100000, 999999)]
-            out = []
-            for _, row in df.iterrows():
-                raw_id = pd.to_numeric(row.get("FinInstrmId"), errors="coerce")
-                if pd.isna(raw_id):
-                    continue
-                code = str(int(raw_id))
-                symbol = clean_text(row.get("TckrSymb")) or code
-                isin = clean_text(row.get("ISIN"))
-                out.append({
-                    "symbol": symbol,
-                    "ticker": code + ".BO",
-                    "exchange": "BSE",
-                    "isin": isin,
-                })
-            if out:
-                log.info("BSE bhavcopy date %s; instruments %d",
-                         date_text, len(out))
-                return out
-        except Exception as exc:
-            last_error = exc
-            log.warning("BSE attempt %s failed: %s", date_text, exc)
-    raise RuntimeError(f"BSE bhavcopy unavailable: {last_error}")
-
-
-def get_stock_universe():
-    session = make_session()
-    nse = get_nse_stocks(session)
-    bse = get_bse_stocks(session)
-    combined, seen_isin, seen_ticker = [], set(), set()
-    # NSE first; if same ISIN is listed on both, use NSE ticker once.
-    for item in nse + bse:
-        isin, ticker = item["isin"], item["ticker"]
-        if isin and isin in seen_isin:
-            continue
-        if ticker in seen_ticker:
-            continue
-        combined.append(item)
-        seen_ticker.add(ticker)
-        if isin:
-            seen_isin.add(isin)
-    log.info("NSE %d | BSE %d | Combined unique %d",
-             len(nse), len(bse), len(combined))
-    return combined
 
 
 def normalize_price_data(data):
@@ -318,8 +239,17 @@ def check_stock(symbol, data, exchange, ticker):
     body_pct = abs(close - op) / candle_range * 100
     if close <= op:
         return None, "Not green candle"
-    if body_pct > DOJI_BODY_LIMIT:
-        return None, "Doji body above limit"
+
+    # USER-APPROVED CUSTOM PATTERN (all 3 sketches):
+    # Green body, body centered by nearly equal upper/lower wicks.
+    # Body may be small, medium, or large; no body-percentage limit.
+    upper_wick = hi - max(op, close)
+    lower_wick = min(op, close) - lo
+    if upper_wick <= 0 or lower_wick <= 0:
+        return None, "Both upper and lower wicks are required"
+    wick_ratio = max(upper_wick, lower_wick) / min(upper_wick, lower_wick)
+    if wick_ratio > DOJI_WICK_RATIO_MAX:
+        return None, "Upper/lower wicks are not approximately equal"
 
     high_52 = float(data["High"].tail(252).max())
     if high_52 <= 0:
@@ -340,8 +270,11 @@ def check_stock(symbol, data, exchange, ticker):
 
     return {
         "symbol": symbol, "exchange": exchange, "ticker": ticker,
+        "candle_pattern": "GREEN_BALANCED_WICK",
         "price": round(close, 2), "emas": matched,
         "ema_values": ema_values, "body": round(body_pct, 2),
+        "upper_wick": round(upper_wick, 4), "lower_wick": round(lower_wick, 4),
+        "wick_ratio": round(wick_ratio, 2),
         "high_distance": round(high_gap, 2),
         "data_date": str(pd.Timestamp(data.index[-1]).date()),
         "history_rows": rows, "history_days": span,
@@ -391,7 +324,7 @@ def send_telegram_report(matches, scan_date, latest_date, total,
         if isinstance(x, dict)
     }
     lines = [
-        "MY TRADING PRO - NSE + BSE DAILY SCANNER",
+        "MY TRADING PRO - NSE DAILY SCANNER",
         f"Scan date: {scan_date}",
         f"Latest market data: {latest_date}",
         f"Total instruments: {total}",
@@ -415,7 +348,8 @@ def send_telegram_report(matches, scan_date, latest_date, total,
             f"Market cap: Rs {item['market_cap_cr']} crore",
             f"EMA within 1%: {', '.join(item['emas'])}",
             f"EMA values: {item['ema_values']}",
-            f"Green Doji body: {item['body']}%",
+            f"Custom Green balanced-wick candle: {item['candle_pattern']}",
+            f"Body: {item['body']}% (no size limit) | Wick ratio: {item['wick_ratio']}",
             f"Distance from 52W high: {item['high_distance']}%",
             f"Data date: {item['data_date']}",
             "",
@@ -438,8 +372,8 @@ def send_telegram_report(matches, scan_date, latest_date, total,
 def run_scanner():
     started = time.time()
     scan_date = str(today_ist())
-    log.info("MY TRADING PRO NSE + BSE SCANNER STARTED")
-    universe = get_stock_universe()
+    log.info("MY TRADING PRO NSE SCANNER STARTED")
+    universe = get_nse_stocks(make_session())
     total = len(universe)
     matches = []
     counts = {
@@ -519,4 +453,3 @@ def run_scanner():
 
 if __name__ == "__main__":
     run_scanner()
-        
