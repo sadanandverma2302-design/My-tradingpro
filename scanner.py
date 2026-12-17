@@ -631,7 +631,7 @@ def send_telegram_report(
     print("Telegram report sent.")
 
 
-def run_scanner():
+ def run_scanner():
     print("MY TRADING PRO NSE + BSE SCANNER STARTED")
     scan_date = str(today_ist())
 
@@ -649,18 +649,17 @@ def run_scanner():
     stale_data = 0
     insufficient_history = 0
     all_latest_dates = []
-
     for start in range(0, total_stocks, BATCH_SIZE):
         batch = universe[start:start + BATCH_SIZE]
-        tickers = [record["ticker"] for record in batch] 
-            for record in batch:
-                symbol = record["symbol"]
-                ticker = record["ticker"]
-                exchange = record["exchange"]
+        tickers = [record["ticker"] for record in batch]
 
-                try:
-                    data = get_ticker_data(prices, ticker)
+        for record in batch:
+            symbol = record["symbol"]
+            ticker = record["ticker"]
+            exchange = record["exchange"]
 
+            try:
+                data = get_ticker_data(prices, ticker)
                     if data is None or data.empty:
                         missing_data += 1
                         print("MISSING PRICE DATA:", exchange, symbol)
