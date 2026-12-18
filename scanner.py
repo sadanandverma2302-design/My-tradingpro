@@ -39,9 +39,9 @@ MIN_CAP_CR = 1000
 MAX_CAP_CR = 100000
 
 # HISTORY
-PRICE_PERIOD = "2y"
-MIN_HISTORY_ROWS = 450
-MIN_HISTORY_DAYS = 700
+PRICE_PERIOD = "3y"
+MIN_HISTORY_ROWS = 700
+MIN_HISTORY_DAYS = 1050
 MAX_DATA_AGE_DAYS = 7
 
 # 52 WEEK HIGH
@@ -882,7 +882,7 @@ def format_report(matches, stats, scan_date):
         f"Market-cap unavailable: {stats['market_cap_unavailable']}",
         f"Missing data: {stats['missing_data']}",
         f"Stale data: {stats['stale_data']}",
-        f"Insufficient 2Y history: {stats['insufficient_history']}",
+        f"Insufficient 3Y history: {stats['insufficient_history']}",
         f"Batch errors: {stats['batch_errors']}",
         "",
     ]
