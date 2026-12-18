@@ -14,8 +14,8 @@ import requests
 import yfinance as yf
 
 # ==========================================================
-# MY TRADING PRO - NSE + BSE ADVANCED DAILY SCANNER
-# VCP + 7-8 DAY BASE + VOLUME DRY-UP + GREEN DOJI
+# MY TRADING PRO - NSE + BSE DAILY TIGHT-BASE SCANNER
+# PRIOR UPTREND + 8-DAY CONSOLIDATION + GREEN BALANCED-WICK CANDLE
 # ==========================================================
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -49,16 +49,9 @@ HIGH_DISTANCE_LIMIT = 15.0
 
 # DOJI
 
-# VCP + SHORT CONSOLIDATION
-VCP_LOOKBACK = 60
-VCP_WINDOW = 10
-VCP_MIN_CONTRACTIONS = 3
-SHORT_BASE_DAYS = 8                 # 7-8 daily candles; use 8 for stable comparison
+# SHORT CONSOLIDATION
+SHORT_BASE_DAYS = 8
 SHORT_BASE_MAX_RANGE_PCT = 10.0
-VOLUME_DRYUP_RATIO = 0.80
-
-# MOMENTUM / VOLATILITY
-MIN_ATR_PERCENT = 2.0
 
 # DOWNLOAD
 BATCH_SIZE = 40
@@ -570,42 +563,28 @@ def check_history(data):
 # GREEN DOJI - THREE BODY SIZES
 # ==========================================================
 
-def check_green_doji(candle):
-    """Green small-body candle with approximately equal upper/lower wicks."""
-    op = float(candle["Open"])
-    hi = float(candle["High"])
-    lo = float(candle["Low"])
-    close = float(candle["Close"])
 
+def check_green_doji(candle):
+    """Green candle with approximately balanced upper and lower wicks; no body-size cutoff."""
+    op, hi, lo, close = map(float, (
+        candle["Open"], candle["High"], candle["Low"], candle["Close"]
+    ))
     if close <= op or hi <= lo:
         return None
-
-    body = close - op
     upper_wick = hi - close
     lower_wick = op - lo
-
-    # A small body must be no larger than either wick. Wicks are considered
-    # approximately equal when the smaller is at least 70% of the larger.
     if min(upper_wick, lower_wick) <= 0:
-        return None
-    if body > min(upper_wick, lower_wick):
         return None
     wick_ratio = min(upper_wick, lower_wick) / max(upper_wick, lower_wick)
     if wick_ratio < 0.70:
         return None
-
-    candle_range = hi - lo
-    body_pct = body / candle_range * 100.0
+    body_pct = abs(close - op) / (hi - lo) * 100.0
     return {
-        "type": "GREEN SMALL-BODY EQUAL-WICK CANDLE",
+        "type": "GREEN CANDLE WITH BALANCED WICKS",
         "body_pct": round(body_pct, 2),
         "wick_balance_pct": round(wick_ratio * 100.0, 1),
     }
 
-
-# ==========================================================
-# 52 WEEK HIGH
-# ==========================================================
 
 def check_52_week_high(data, lookback=252):
     high_52 = float(data["High"].tail(lookback).max())
@@ -620,36 +599,20 @@ def check_52_week_high(data, lookback=252):
 # PRICE MOMENTUM AND FAST MOVEMENT
 # ==========================================================
 
+
 def check_momentum(data, timeframe="1d"):
-    """Require a prior uptrend and minimum ATR; no 20-day return filter."""
+    """Require a prior uptrend; no EMA or ATR filter."""
     close = data["Close"].astype(float)
-    high = data["High"].astype(float)
-    low = data["Low"].astype(float)
     if timeframe == "1d":
         if len(data) < 151 or float(close.iloc[-51]) <= float(close.iloc[-151]):
             return None
+        change = (float(close.iloc[-51]) / float(close.iloc[-151]) - 1.0) * 100.0
     else:
         if len(data) < 41 or float(close.iloc[-21]) <= float(close.iloc[-41]):
             return None
-    previous_close = close.shift(1)
-    tr = pd.concat([
-        high - low,
-        (high - previous_close).abs(),
-        (low - previous_close).abs(),
-    ], axis=1).max(axis=1)
-    atr = float(tr.rolling(14).mean().iloc[-1])
-    close_now = float(close.iloc[-1])
-    if close_now <= 0:
-        return None
-    atr_pct = atr / close_now * 100.0
-    if atr_pct < MIN_ATR_PERCENT:
-        return None
-    return {"atr_pct": round(atr_pct, 2)}
+        change = (float(close.iloc[-21]) / float(close.iloc[-41]) - 1.0) * 100.0
+    return {"prior_uptrend_pct": round(change, 2)}
 
-
-# ==========================================================
-# VCP + 7-8 DAY SHORT CONSOLIDATION
-# ==========================================================
 
 def _range_pct(segment):
     high = float(segment["High"].max())
@@ -659,153 +622,81 @@ def _range_pct(segment):
     return (high - low) / low * 100.0
 
 
-def _volume_dryup(segment, baseline):
-    base_volume = float(baseline["Volume"].mean())
-    recent_volume = float(segment["Volume"].mean())
-    if base_volume <= 0:
-        return None
-    ratio = recent_volume / base_volume
-    return ratio if ratio <= VOLUME_DRYUP_RATIO else None
-
-
-def check_vcp(data):
-    """Find three sequentially smaller 10-session ranges and a dry-up."""
-    if len(data) < 30:
-        return None
-
-    # Exclude the most recent 8 candles from the three completed swings;
-    # the doji may appear in any contraction zone, including the latest one.
-    sample = data.iloc[-30:]
-    segments = [sample.iloc[0:10], sample.iloc[10:20], sample.iloc[20:30]]
-    ranges = [_range_pct(part) for part in segments]
-    if any(value is None for value in ranges):
-        return None
-    if not (ranges[0] > ranges[1] > ranges[2]):
-        return None
-
-    volume_ratio = _volume_dryup(segments[-1], data.iloc[-60:-30] if len(data) >= 60 else data.iloc[:-30])
-    if volume_ratio is None:
-        return None
-
-    doji = None
-    doji_index = None
-    for segment in reversed(segments):
-        for idx, candle in segment.iloc[::-1].iterrows():
-            found = check_green_doji(candle)
-            if found:
-                doji, doji_index = found, idx
-                break
-        if doji:
-            break
-    if not doji:
-        return None
-
-    return {
-        "pattern": "VCP",
-        "contractions": [round(x, 2) for x in ranges],
-        "volume_dryup": round(volume_ratio, 2),
-        "doji": doji,
-        "doji_date": str(pd.Timestamp(doji_index).date()),
-    }
-
-
 def check_short_consolidation(data):
-    """Detect a tight 7-8 candle base with narrowing range and volume dry-up."""
+    """8-session tight base; narrowing second half; green balanced-wick candle inside base."""
     if len(data) < SHORT_BASE_DAYS + 20:
         return None
-
     base = data.iloc[-SHORT_BASE_DAYS:]
-    first_half = base.iloc[:4]
-    second_half = base.iloc[4:]
+    first_half, second_half = base.iloc[:4], base.iloc[4:]
     total_range = _range_pct(base)
     first_range = _range_pct(first_half)
     second_range = _range_pct(second_half)
-
     if total_range is None or first_range is None or second_range is None:
         return None
     if total_range > SHORT_BASE_MAX_RANGE_PCT or second_range >= first_range:
         return None
 
-    volume_ratio = _volume_dryup(base, data.iloc[-28:-8])
-    if volume_ratio is None:
-        return None
-
-    doji = None
-    doji_index = None
+    found_candle = None
+    found_date = None
     for idx, candle in base.iloc[::-1].iterrows():
         found = check_green_doji(candle)
         if found:
-            doji, doji_index = found, idx
+            found_candle, found_date = found, idx
             break
-    if not doji:
+    if found_candle is None:
         return None
-
     return {
-        "pattern": "SHORT CONSOLIDATION (7-8 DAYS)",
+        "pattern": "TIGHT CONSOLIDATION (8 DAILY CANDLES)",
         "contractions": [round(first_range, 2), round(second_range, 2)],
-        "volume_dryup": round(volume_ratio, 2),
-        "doji": doji,
-        "doji_date": str(pd.Timestamp(doji_index).date()),
+        "doji": found_candle,
+        "doji_date": str(pd.Timestamp(found_date).date()),
     }
 
 
+
 def check_pattern(data):
-    """Accept either the longer 3-contraction VCP or the 7-8 day tight base."""
-    return check_vcp(data) or check_short_consolidation(data)
+    """Only the agreed short tight-consolidation setup is accepted."""
+    return check_short_consolidation(data)
 
 
-# ==========================================================
-# TECHNICAL STOCK CHECK
-# ==========================================================
 
 def check_stock(data, timeframe="1d"):
-    """Apply the agreed filters to a completed daily or weekly candle series."""
-    minimum_rows = MIN_HISTORY_ROWS if timeframe == "1d" else 80
-    if data is None or len(data) < minimum_rows:
+    """Apply the agreed completed daily-candle scanner conditions."""
+    if timeframe != "1d":
+        return None, "unsupported_timeframe"
+    if data is None or len(data) < MIN_HISTORY_ROWS:
         return None, "insufficient_history"
-
-    max_age = MAX_DATA_AGE_DAYS if timeframe == "1d" else 14
-    fresh, latest_date, age = check_freshness(data, max_age_days=max_age)
+    fresh, latest_date, age = check_freshness(data)
     if not fresh or age is None:
         return None, "stale_data"
-
-    history_ok, rows, days = check_history(data) if timeframe == "1d" else (len(data) >= 80 and (pd.Timestamp(data.index[-1]).date() - pd.Timestamp(data.index[0]).date()).days >= 500, len(data), (pd.Timestamp(data.index[-1]).date() - pd.Timestamp(data.index[0]).date()).days)
+    history_ok, rows, days = check_history(data)
     if not history_ok:
         return None, "insufficient_history"
-
-    high_ok, high_gap = check_52_week_high(data, 252 if timeframe == "1d" else 52)
+    high_ok, high_gap = check_52_week_high(data, 252)
     if not high_ok:
         return None, "52w_high_rejected"
-
-    momentum = check_momentum(data, timeframe=timeframe)
+    momentum = check_momentum(data, timeframe="1d")
     if not momentum:
         return None, "momentum_rejected"
-
     pattern = check_pattern(data)
     if not pattern:
-        return None, "vcp_rejected"
-
-    result = {
+        return None, "consolidation_rejected"
+    return {
         "latest_date": str(latest_date),
         "close": round(float(data["Close"].iloc[-1]), 2),
         "doji_type": pattern["doji"]["type"],
         "doji_body_pct": pattern["doji"]["body_pct"],
+        "wick_balance_pct": pattern["doji"]["wick_balance_pct"],
         "doji_date": pattern["doji_date"],
         "high_gap_pct": high_gap,
-        "atr_pct": momentum["atr_pct"],
-        "timeframe": timeframe,
+        "prior_uptrend_pct": momentum["prior_uptrend_pct"],
+        "timeframe": "1d",
         "pattern": pattern["pattern"],
         "contractions": pattern["contractions"],
-        "volume_dryup_ratio": pattern["volume_dryup"],
         "history_rows": rows,
         "history_days": days,
-    }
-    return result, "matched"
+    }, "matched"
 
-
-# ==========================================================
-# MARKET CAP
-# ==========================================================
 
 def get_market_cap_crore(ticker):
     """Return market cap in INR crore; None when Yahoo does not supply INR cap."""
@@ -908,7 +799,7 @@ def new_stats():
         "doji_rejected": 0,
         "52w_high_rejected": 0,
         "momentum_rejected": 0,
-        "vcp_rejected": 0,
+        "consolidation_rejected": 0,
         "exchange_failures": [],
     }
 
@@ -981,7 +872,7 @@ def scan_exchange(stocks, stats, timeframe="1d"):
 
 def format_report(matches, stats, scan_date):
     lines = [
-        "MY TRADING PRO - NSE + BSE VCP DAILY SCANNER",
+        "MY TRADING PRO - NSE + BSE DAILY TIGHT-BASE SCANNER",
         f"Scan date: {scan_date}",
         f"Latest market data: {max((m['latest_date'] for m in matches), default='See data-quality counters')}",
         f"Total instruments: {stats['total_instruments']}",
@@ -1011,11 +902,10 @@ def format_report(matches, stats, scan_date):
         lines.extend([
             f"{index}. {item['exchange']} {item['symbol']} ({item['ticker']})",
             f"Close: {item['close']} | Market cap: {cap_text}",
-            f"52W high gap: {item['high_gap_pct']}% | Doji: {item['doji_type']} ({item['doji_body_pct']}%)",
-            f"ATR: {item['atr_pct']}% | Timeframe: {item['timeframe']}",
+            f"52W high gap: {item['high_gap_pct']}% | {item['doji_type']} | Wick balance: {item['wick_balance_pct']}%",
+            f"Prior uptrend: {item['prior_uptrend_pct']}% | Timeframe: DAILY",
             f"Pattern: {item['pattern']} | Doji date: {item['doji_date']}",
             f"Contraction ranges: {contractions}",
-            f"Volume dry-up ratio: {item['volume_dryup_ratio']}",
             f"Data date: {item['latest_date']}",
             "",
         ])
@@ -1049,10 +939,9 @@ def format_weekly_report(matches, stats, scan_date):
         lines.extend([
             f"{index}. {item['exchange']} {item['symbol']} ({item['ticker']})",
             f"Weekly close: {item['close']} | Market cap: {cap_text}",
-            f"52W high gap: {item['high_gap_pct']}% | {item['doji_type']} ({item['doji_body_pct']}%)",
+            f"52W high gap: {item['high_gap_pct']}% | {item['doji_type']} | Wick balance: {item['wick_balance_pct']}%",
             f"Pattern: {item['pattern']} | Doji week: {item['doji_date']}",
             f"Contraction ranges: {' > '.join(f'{x:.2f}%' for x in item['contractions'])}",
-            f"Volume dry-up ratio: {item['volume_dryup_ratio']} | ATR: {item['atr_pct']}%",
             f"Weekly data date: {item['latest_date']}",
             "",
         ])
@@ -1100,7 +989,7 @@ def main():
     nse_stocks = None
     bse_stocks = None
 
-    log.info("Starting NSE + BSE daily VCP scanner")
+    log.info("Starting NSE + BSE daily tight-base scanner")
     try:
         nse_stocks = get_nse_stocks()
         all_matches.extend(scan_exchange(nse_stocks, stats, timeframe="1d"))
@@ -1128,10 +1017,6 @@ def main():
             telegram_ok = False
             break
     log.info("Daily Telegram sent: %s", telegram_ok)
-
-    # Friday run: send a separate weekly report, including 0 matches.
-    if today_ist().weekday() == 4:
-        run_weekly_scanner(nse_stocks, bse_stocks, scan_date)
 
     elapsed = round(time.time() - started, 1)
     log.info("All scans finished in %s seconds", elapsed)
