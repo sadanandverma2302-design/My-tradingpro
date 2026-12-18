@@ -4,6 +4,8 @@ import os
 import time
 import json
 import logging
+import re
+import zipfile
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -23,8 +25,10 @@ NSE_URLS = [
     "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
 ]
 
+# BSE publishes the equity Scrip Master as SCRIP.ZIP.
+# The old /downloads1/Equity.csv endpoint returned HTTP 404.
 BSE_URLS = [
-    "https://www.bseindia.com/downloads1/Equity.csv",
+    "https://www.bseindia.com/downloads/Help/file/scrip.zip",
 ]
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -183,61 +187,212 @@ def get_nse_stocks():
 # BSE STOCK LIST
 # ==========================================================
 
-def get_bse_stocks():
-    session = make_session()
-    df = download_csv(session, BSE_URLS)
-
+def _normalise_bse_columns(df):
+    """Normalize a BSE master table whether it has headers or positional fields."""
+    df = df.copy()
     df.columns = [
-        str(c).strip().upper().replace(" ", "")
+        re.sub(r"[^A-Z0-9]", "", str(c).strip().upper())
         for c in df.columns
     ]
+    return df
 
-    code_col = next(
-        (c for c in df.columns
-         if c in ("SECURITYCODE", "SC_CODE", "SCRIPCODE")),
-        None
+
+def _read_bse_master_member(content, member_name):
+    """
+    Read one CSV/TXT member from BSE SCRIP.ZIP.
+
+    BSE's documented standard master starts with:
+    1 Scrip Code, 2 Instrument Code, 3 Group, 4 Scrip Name,
+    5 ISIN, 8 Security Type Flag, 60 Instrument Status,
+    64 Instrument Type.
+    """
+    last_error = None
+
+    for delimiter in ("|", ",", "\t"):
+        try:
+            table = pd.read_csv(
+                io.BytesIO(content),
+                sep=delimiter,
+                dtype=str,
+                header=None,
+                engine="python",
+                on_bad_lines="skip",
+                encoding_errors="replace",
+            )
+            if table.shape[1] >= 5 and not table.empty:
+                first_row = [
+                    re.sub(r"[^A-Z0-9]", "", str(v).strip().upper())
+                    for v in table.iloc[0, :min(8, table.shape[1])].tolist()
+                ]
+                header_tokens = {
+                    "SCRIPCODE", "SECURITYCODE", "INSTRUMENTCODE",
+                    "SECURITYID", "ISINCODE", "ISIN"
+                }
+
+                if any(token in header_tokens for token in first_row):
+                    table.columns = table.iloc[0].astype(str).tolist()
+                    table = table.iloc[1:].reset_index(drop=True)
+                    table = _normalise_bse_columns(table)
+                else:
+                    table = table.reset_index(drop=True)
+
+                return table
+        except Exception as exc:
+            last_error = exc
+
+    raise ValueError(
+        f"Cannot parse BSE master member {member_name}: {last_error}"
     )
 
-    symbol_col = next(
-        (c for c in df.columns
-         if c in ("SECURITYID", "SC_NAME", "SCRIPID")),
-        None
-    )
 
-    isin_col = next(
-        (c for c in df.columns if "ISIN" in c),
-        None
-    )
+def _column_by_names(df, names):
+    for name in names:
+        if name in df.columns:
+            return name
+    return None
 
-    if not code_col or not symbol_col:
-        raise ValueError(
-            "BSE master format changed; cannot identify security columns"
-        )
 
-    stocks = []
+def get_bse_stocks():
+    session = make_session()
+    session.headers.update({
+        "Referer": "https://www.bseindia.com/",
+        "Accept": "application/zip,application/octet-stream,text/csv,*/*",
+    })
 
-    for _, row in df.iterrows():
-        code = clean_text(row.get(code_col))
-        symbol = clean_text(row.get(symbol_col))
+    last_error = None
+    for url in BSE_URLS:
+        try:
+            response = session.get(url, timeout=60)
+            response.raise_for_status()
 
-        if not code.isdigit() or not symbol:
-            continue
+            if not zipfile.is_zipfile(io.BytesIO(response.content)):
+                raise ValueError(
+                    "BSE Scrip Master response is not a ZIP archive"
+                )
 
-        if isin_col and clean_text(row.get(isin_col)) == "":
-            continue
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                members = [
+                    name for name in archive.namelist()
+                    if not name.endswith("/")
+                    and name.lower().endswith((".csv", ".txt"))
+                ]
+                members.sort(
+                    key=lambda name: (
+                        0 if "scrip" in name.lower() else 1,
+                        name.lower()
+                    )
+                )
 
-        stocks.append({
-            "symbol": symbol,
-            "ticker": code + ".BO",
-            "exchange": "BSE",
-            "isin": clean_text(row.get(isin_col)) if isin_col else "",
-        })
+                parsed = None
+                parse_errors = []
 
-    if not stocks:
-        raise ValueError("BSE stock list empty")
+                for member in members:
+                    try:
+                        content = archive.read(member)
+                        candidate = _read_bse_master_member(content, member)
+                        if candidate.shape[1] >= 5:
+                            parsed = candidate
+                            break
+                    except Exception as exc:
+                        parse_errors.append(f"{member}: {exc}")
 
-    log.info("BSE instruments: %d", len(stocks))
-    return stocks
+                if parsed is None:
+                    raise ValueError(
+                        "No readable equity master found in SCRIP.ZIP. "
+                        + "; ".join(parse_errors[:3])
+                    )
+
+            df = parsed
+
+            code_col = _column_by_names(
+                df, ["SCRIPCODE", "SECURITYCODE", "SCCODE"]
+            )
+            symbol_col = _column_by_names(
+                df, ["INSTRUMENTCODE", "SECURITYID", "SCRIPID", "SCNAME"]
+            )
+            isin_col = _column_by_names(df, ["ISINCODE", "ISIN"])
+            type_col = _column_by_names(
+                df, ["SECURITYTYPEFLAG", "SECURITYTYPE", "INSTRUMENTTYPEFLAG"]
+            )
+            status_col = _column_by_names(
+                df, ["INSTRUMENTSTATUSFLAG", "INSTRUMENTSTATUS", "STATUS"]
+            )
+            instrument_col = _column_by_names(df, ["INSTRUMENTTYPE"])
+
+            # Positional fields from BSE's standardised master format.
+            if code_col is None and df.shape[1] >= 1:
+                code_col = df.columns[0]
+            if symbol_col is None and df.shape[1] >= 2:
+                symbol_col = df.columns[1]
+            if isin_col is None and df.shape[1] >= 5:
+                isin_col = df.columns[4]
+            if type_col is None and df.shape[1] >= 8:
+                type_col = df.columns[7]
+            if status_col is None and df.shape[1] >= 60:
+                status_col = df.columns[59]
+            if instrument_col is None and df.shape[1] >= 64:
+                instrument_col = df.columns[63]
+
+            if not code_col or not symbol_col:
+                raise ValueError(
+                    "BSE master format changed; Scrip Code/Instrument Code "
+                    "columns could not be identified"
+                )
+
+            if type_col:
+                df = df[
+                    df[type_col].astype(str).str.strip().str.upper().isin(
+                        ["EQ", "E", "EQUITY"]
+                    )
+                ]
+            if status_col:
+                df = df[
+                    df[status_col].astype(str).str.strip().str.upper() == "A"
+                ]
+            if instrument_col:
+                df = df[
+                    df[instrument_col].astype(str).str.strip().str.upper()
+                    .isin(["E", "EQ", "EQUITY"])
+                ]
+
+            stocks = []
+            for _, row in df.iterrows():
+                code = clean_text(row.get(code_col))
+                symbol = clean_text(row.get(symbol_col))
+                isin = clean_text(row.get(isin_col)) if isin_col else ""
+
+                if code.endswith(".0") and code[:-2].isdigit():
+                    code = code[:-2]
+
+                if not code.isdigit() or not symbol:
+                    continue
+                if isin and not isin.upper().startswith("IN"):
+                    continue
+
+                stocks.append({
+                    "symbol": symbol,
+                    "ticker": code + ".BO",
+                    "exchange": "BSE",
+                    "isin": isin,
+                })
+
+            if len(stocks) < 100:
+                raise ValueError(
+                    f"BSE master parsed but only {len(stocks)} valid "
+                    "equity records were found; refusing an incomplete list"
+                )
+
+            unique = {item["ticker"]: item for item in stocks}
+            stocks = list(unique.values())
+
+            log.info("BSE instruments: %d (source: %s)", len(stocks), url)
+            return stocks
+
+        except Exception as exc:
+            last_error = exc
+            log.warning("BSE master download failed %s: %s", url, exc)
+
+    raise RuntimeError(str(last_error))
 
 
 # ==========================================================
@@ -585,545 +740,4 @@ def check_vcp(data):
         contractions.append((high - low) / low * 100)
 
         if len(contractions) >= 4:
-            break
-
-    if len(contractions) < VCP_MIN_CONTRACTIONS:
-        return None
-
-    # Reverse: oldest to newest
-    contractions = list(reversed(contractions))
-
-    for i in range(1, len(contractions)):
-        if contractions[i] >= contractions[i - 1]:
-            return None
-
-    # Volume dry-up
-    volumes = data["Volume"].astype(float)
-
-    old_volume = float(
-        volumes.iloc[-30:-10].mean()
-    )
-
-    recent_volume = float(
-        volumes.iloc[-10:-1].mean()
-    )
-
-    if old_volume <= 0:
-        return None
-
-    dryup_ratio = recent_volume / old_volume
-
-    if dryup_ratio > VOLUME_DRYUP_RATIO:
-        return None
-
-    return {
-        "contractions": [
-            round(x, 2) for x in contractions
-        ],
-        "volume_dryup": round(dryup_ratio, 2),
-    }
-
-
-# ==========================================================
-# PRICE + VOLUME CONFIRMATION
-# ==========================================================
-
-def check_price_volume_confirmation(data):
-    close = data["Close"].astype(float)
-    volume = data["Volume"].astype(float)
-
-    if len(data) < 22:
-        return False, None
-
-    # VCP setup: latest Green Doji is expected to have lower volume.
-    # Breakout confirmation is evaluated separately when it occurs.
-    today_close = float(close.iloc[-1])
-    yesterday_close = float(close.iloc[-2])
-
-    average_volume = float(volume.iloc[-21:-1].mean())
-    today_volume = float(volume.iloc[-1])
-
-    if average_volume <= 0:
-        return False, None
-
-    volume_ratio = today_volume / average_volume
-
-    return (
-        today_close > yesterday_close,
-        round(volume_ratio, 2),
-    )
-
-
-# ==========================================================
-# TECHNICAL STOCK CHECK
-# ==========================================================
-
-def check_stock(record, data):
-    symbol = record["symbol"]
-    exchange = record["exchange"]
-    ticker = record["ticker"]
-
-    data = normalize_price_data(data)
-
-    if data is None:
-        return None, "Invalid OHLCV"
-
-    enough, rows, days = check_history(data)
-
-    if not enough:
-        return None, "Insufficient 2Y history"
-
-    # Last fully completed daily candle.
-    candle = data.iloc[-1]
-
-    # 1. Green Doji
-    doji = check_green_doji(candle)
-
-    if not doji:
-        return None, "Last candle is not Green Doji"
-
-    # 2. 52 Week High
-    high_ok, high_gap = check_52_week_high(data)
-
-    if not high_ok:
-        return None, "Outside 52W high range"
-
-    # 3. Momentum
-    momentum = check_momentum(data)
-
-    if not momentum:
-        return None, "Momentum/fast movement failed"
-
-    # 4. Clean chart
-    chop = calculate_choppiness(data)
-
-    if chop is None or chop >= MAX_CHOPPINESS:
-        return None, "Choppy chart"
-
-    # 5. VCP and volume dry-up
-    vcp = check_vcp(data)
-
-    if not vcp:
-        return None, "VCP/Volume dry-up failed"
-
-    # 6. Price and volume confirmation
-    price_up, volume_ratio = check_price_volume_confirmation(data)
-
-    if not price_up:
-        return None, "Price confirmation failed"
-
-    close = float(candle["Close"])
-
-    return {
-        "symbol": symbol,
-        "exchange": exchange,
-        "ticker": ticker,
-        "price": round(close, 2),
-        "doji_type": doji["type"],
-        "doji_body": doji["body_pct"],
-        "high_distance": high_gap,
-        "return_20d": momentum["return_20d"],
-        "atr_pct": momentum["atr_pct"],
-        "choppiness": chop,
-        "contractions": vcp["contractions"],
-        "volume_dryup": vcp["volume_dryup"],
-        "volume_ratio": volume_ratio,
-        "data_date": str(pd.Timestamp(data.index[-1]).date()),
-        "history_rows": rows,
-        "history_days": days,
-    }, "Technical match"
-
-
-# ==========================================================
-# MARKET CAP AND SECTOR
-# ==========================================================
-
-def get_stock_info(ticker):
-    """Return market-cap details and an explicit eligibility status."""
-    try:
-        info = yf.Ticker(ticker).get_info()
-        cap = info.get("marketCap")
-
-        if cap is None or float(cap) <= 0:
-            return {"eligible": False, "available": False}
-
-        cap_cr = float(cap) / 10000000
-        return {
-            "eligible": MIN_CAP_CR <= cap_cr <= MAX_CAP_CR,
-            "available": True,
-            "market_cap_cr": round(cap_cr, 2),
-            "sector": str(info.get("sector") or "Unknown"),
-            "industry": str(info.get("industry") or "Unknown"),
-        }
-    except Exception as exc:
-        log.warning("Info failed %s: %s", ticker, exc)
-        return {"eligible": False, "available": False}
-
-
-def check_sector_strength(candidates):
-    """
-    Calculate average 20-day return of each represented sector.
-    Compare it with NIFTY 50 20-day return.
-
-    This is a sector proxy, not an official sector-index ranking.
-    """
-
-    if not candidates:
-        return []
-
-    try:
-        benchmark = yf.download(
-            "^NSEI",
-            period="3mo",
-            interval="1d",
-            auto_adjust=True,
-            progress=False,
-        )
-
-        if benchmark is None or benchmark.empty:
-            log.warning("NIFTY benchmark unavailable")
-            return []
-
-        if isinstance(benchmark.columns, pd.MultiIndex):
-            benchmark.columns = benchmark.columns.get_level_values(0)
-
-        benchmark_close = benchmark["Close"].dropna()
-
-        if len(benchmark_close) < 21:
-            return []
-
-        nifty_return = (
-            float(benchmark_close.iloc[-1]) /
-            float(benchmark_close.iloc[-21]) - 1
-        ) * 100
-
-    except Exception as exc:
-        log.warning("Benchmark error: %s", exc)
-        return []
-
-    sector_returns = {}
-
-    for item in candidates:
-        sector = item.get("sector", "Unknown")
-
-        if sector == "Unknown":
-            continue
-
-        ticker = item["ticker"]
-
-        try:
-            prices = yf.download(
-                ticker,
-                period="3mo",
-                interval="1d",
-                auto_adjust=True,
-                progress=False,
-                threads=False,
-            )
-
-            if prices is None or prices.empty:
-                continue
-
-            if isinstance(prices.columns, pd.MultiIndex):
-                prices.columns = prices.columns.get_level_values(0)
-
-            series = prices["Close"].dropna()
-
-            if len(series) < 21:
-                continue
-
-            ret = (
-                float(series.iloc[-1]) /
-                float(series.iloc[-21]) - 1
-            ) * 100
-
-            sector_returns.setdefault(sector, []).append(ret)
-
-        except Exception as exc:
-            log.warning("Sector data failed for %s: %s", ticker, exc)
-            continue
-
-
-# ==========================================================
-# TELEGRAM
-# ==========================================================
-
-def send_telegram(message):
-    if not BOT_TOKEN or not CHAT_ID:
-        log.error("Telegram credentials missing: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
-        return False
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    try:
-        # Telegram message limit is 4096 characters; keep a safe margin.
-        chunks = []
-        while message:
-            cut = min(3900, len(message))
-            if cut < len(message):
-                split_at = message.rfind("\n", 0, cut)
-                if split_at > 1000:
-                    cut = split_at
-            chunks.append(message[:cut])
-            message = message[cut:].lstrip("\n")
-
-        for chunk in chunks:
-            response = requests.post(
-                url,
-                json={
-                    "chat_id": CHAT_ID,
-                    "text": chunk,
-                    "disable_web_page_preview": True,
-                },
-                timeout=30,
-            )
-            response.raise_for_status()
-            result = response.json()
-            if not result.get("ok"):
-                raise RuntimeError(str(result))
-        log.info("Telegram message sent")
-        return True
-    except Exception as exc:
-        log.exception("Telegram send failed: %s", exc)
-        return False
-
-
-# ==========================================================
-# INSTRUMENT UNIVERSE
-# ==========================================================
-
-def get_all_stocks():
-    stocks = []
-    errors = []
-
-    try:
-        stocks.extend(get_nse_stocks())
-    except Exception as exc:
-        errors.append(f"NSE list error: {exc}")
-        log.exception("NSE stock list failed")
-
-    try:
-        stocks.extend(get_bse_stocks())
-    except Exception as exc:
-        errors.append(f"BSE list error: {exc}")
-        log.exception("BSE stock list failed")
-
-    # Remove duplicate exchange/ticker entries without dropping NSE/BSE listings.
-    unique = {}
-    for item in stocks:
-        unique[(item["exchange"], item["ticker"])] = item
-
-    stocks = list(unique.values())
-    if not stocks:
-        raise RuntimeError("Both NSE and BSE instrument lists are empty. " + " | ".join(errors))
-
-    return stocks, errors
-
-
-# ==========================================================
-# SCAN ENGINE
-# ==========================================================
-
-def scan_market():
-    scan_date = today_ist().isoformat()
-    stocks, list_errors = get_all_stocks()
-
-    counters = {
-        "total": len(stocks),
-        "technical_matches": 0,
-        "market_cap_rejected": 0,
-        "market_cap_unavailable": 0,
-        "missing_data": 0,
-        "stale_data": 0,
-        "insufficient_history": 0,
-        "batch_errors": 0,
-        "other_rejected": 0,
-    }
-
-    matches = []
-    rejection_reasons = {}
-
-    for offset in range(0, len(stocks), BATCH_SIZE):
-        batch = stocks[offset:offset + BATCH_SIZE]
-        tickers = [item["ticker"] for item in batch]
-        log.info(
-            "Downloading batch %d-%d of %d",
-            offset + 1, offset + len(batch), len(stocks)
-        )
-
-        raw = download_batch(tickers)
-        if raw is None or raw.empty:
-            counters["batch_errors"] += 1
-            counters["missing_data"] += len(batch)
-            log.error("Batch download failed: %s", ", ".join(tickers))
-            time.sleep(REQUEST_PAUSE_SECONDS)
-            continue
-
-        for record in batch:
-            ticker = record["ticker"]
-            data = get_ticker_data(raw, ticker)
-
-            if data is None or data.empty:
-                counters["missing_data"] += 1
-                rejection_reasons["Missing price data"] = (
-                    rejection_reasons.get("Missing price data", 0) + 1
-                )
-                continue
-
-            fresh, latest_date, age = check_freshness(data)
-            if not fresh:
-                counters["stale_data"] += 1
-                rejection_reasons["Stale price data"] = (
-                    rejection_reasons.get("Stale price data", 0) + 1
-                )
-                continue
-
-            enough, rows, days = check_history(data)
-            if not enough:
-                counters["insufficient_history"] += 1
-                rejection_reasons["Insufficient 2Y history"] = (
-                    rejection_reasons.get("Insufficient 2Y history", 0) + 1
-                )
-                continue
-
-            result, reason = check_stock(record, data)
-            if result is None:
-                if reason == "Insufficient 2Y history":
-                    counters["insufficient_history"] += 1
-                else:
-                    counters["other_rejected"] += 1
-                rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
-                continue
-
-            counters["technical_matches"] += 1
-
-            cap_info = get_stock_info(ticker)
-            if not cap_info or not cap_info.get("available"):
-                counters["market_cap_unavailable"] += 1
-                continue
-
-            if not cap_info.get("eligible"):
-                counters["market_cap_rejected"] += 1
-                continue
-
-            result["market_cap_cr"] = cap_info["market_cap_cr"]
-            result["sector"] = cap_info.get("sector", "Unknown")
-            result["industry"] = cap_info.get("industry", "Unknown")
-            matches.append(result)
-
-        time.sleep(REQUEST_PAUSE_SECONDS)
-
-    matches.sort(
-        key=lambda x: (x["high_distance"], x["volume_dryup"], x["doji_body"])
-    )
-
-    return scan_date, matches, counters, rejection_reasons, list_errors
-
-
-# ==========================================================
-# TELEGRAM REPORT
-# ==========================================================
-
-def build_report(scan_date, matches, counters, rejection_reasons, list_errors):
-    latest_dates = sorted({item["data_date"] for item in matches})
-    latest_market_data = latest_dates[-1] if latest_dates else "See scanner log"
-
-    lines = [
-        "MY TRADING PRO - NSE + BSE VCP DAILY SCANNER",
-        f"Scan date: {scan_date}",
-        f"Latest matched data date: {latest_market_data}",
-        f"Total instruments: {counters['total']}",
-        f"Final matches: {len(matches)}",
-        f"Technical matches: {counters['technical_matches']}",
-        f"Market-cap rejected: {counters['market_cap_rejected']}",
-        f"Market-cap unavailable: {counters['market_cap_unavailable']}",
-        f"Missing data: {counters['missing_data']}",
-        f"Stale data: {counters['stale_data']}",
-        f"Insufficient 2Y history: {counters['insufficient_history']}",
-        f"Batch errors: {counters['batch_errors']}",
-        "",
-    ]
-
-    if list_errors:
-        lines.append("INSTRUMENT LIST WARNINGS:")
-        lines.extend(f"- {err}" for err in list_errors)
-        lines.append("")
-
-    if not matches:
-        lines.extend([
-            "NO MATCH FOUND",
-            "Aaj scanner ki sabhi conditions pass karne wala koi stock nahi mila.",
-            "Scanner successfully completed; 0 matches is a valid result.",
-        ])
-    else:
-        lines.append("MATCHED STOCKS:")
-        for number, item in enumerate(matches, 1):
-            contraction_text = " -> ".join(
-                f"{value}%" for value in item["contractions"]
-            )
-            lines.extend([
-                "",
-                f"{number}. {item['exchange']}:{item['symbol']}",
-                f"Price: {item['price']}",
-                f"52W High se neeche: {item['high_distance']}%",
-                f"Green Doji: {item['doji_type']} ({item['doji_body']}%)",
-                f"Contractions (oldest to newest): {contraction_text}",
-                f"Volume dry-up ratio: {item['volume_dryup']}",
-                f"20D return: {item['return_20d']}%",
-                f"ATR: {item['atr_pct']}%",
-                f"Choppiness: {item['choppiness']}",
-                f"Market cap: Rs {item['market_cap_cr']} Cr",
-                f"Sector: {item['sector']}",
-                f"Data date: {item['data_date']}",
-            ])
-
-    if rejection_reasons:
-        lines.extend(["", "TOP REJECTION REASONS:"])
-        for reason, count in sorted(
-            rejection_reasons.items(), key=lambda pair: pair[1], reverse=True
-        )[:8]:
-            lines.append(f"- {reason}: {count}")
-
-    lines.extend([
-        "",
-        "Note: Scanner output is for research only, not a buy/sell recommendation."
-    ])
-    return "\n".join(lines)
-
-
-# ==========================================================
-# MAIN
-# ==========================================================
-
-def main():
-    started = time.time()
-    log.info("========== SCANNER STARTED ==========")
-
-    try:
-        scan_date, matches, counters, reasons, list_errors = scan_market()
-        report = build_report(
-            scan_date, matches, counters, reasons, list_errors
-        )
-
-        log.info("\n%s", report)
-        telegram_ok = send_telegram(report)
-
-        log.info(
-            "Completed: matches=%d, telegram_sent=%s, elapsed=%.1f sec",
-            len(matches), telegram_ok, time.time() - started
-        )
-        return 0
-
-    except Exception as exc:
-        log.exception("Scanner failed: %s", exc)
-        error_message = (
-            "MY TRADING PRO SCANNER ERROR\n"
-            f"Date: {today_ist()}\n"
-            f"Error: {str(exc)[:2500]}"
-        )
-        send_telegram(error_message)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
- 
+     
