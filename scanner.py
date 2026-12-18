@@ -739,28 +739,25 @@ def check_stock(record, data):
 # ==========================================================
 
 def get_stock_info(ticker):
+    """Return market-cap details and an explicit eligibility status."""
     try:
         info = yf.Ticker(ticker).get_info()
-
         cap = info.get("marketCap")
 
         if cap is None or float(cap) <= 0:
-            return None
+            return {"eligible": False, "available": False}
 
         cap_cr = float(cap) / 10000000
-
-        if not MIN_CAP_CR <= cap_cr <= MAX_CAP_CR:
-            return None
-
         return {
+            "eligible": MIN_CAP_CR <= cap_cr <= MAX_CAP_CR,
+            "available": True,
             "market_cap_cr": round(cap_cr, 2),
             "sector": str(info.get("sector") or "Unknown"),
             "industry": str(info.get("industry") or "Unknown"),
         }
-
     except Exception as exc:
         log.warning("Info failed %s: %s", ticker, exc)
-        return None
+        return {"eligible": False, "available": False}
 
 
 def check_sector_strength(candidates):
@@ -845,3 +842,288 @@ def check_sector_strength(candidates):
         except Exception as exc:
             log.warning("Sector data failed for %s: %s", ticker, exc)
             continue
+
+
+# ==========================================================
+# TELEGRAM
+# ==========================================================
+
+def send_telegram(message):
+    if not BOT_TOKEN or not CHAT_ID:
+        log.error("Telegram credentials missing: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
+        return False
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    try:
+        # Telegram message limit is 4096 characters; keep a safe margin.
+        chunks = []
+        while message:
+            cut = min(3900, len(message))
+            if cut < len(message):
+                split_at = message.rfind("\n", 0, cut)
+                if split_at > 1000:
+                    cut = split_at
+            chunks.append(message[:cut])
+            message = message[cut:].lstrip("\n")
+
+        for chunk in chunks:
+            response = requests.post(
+                url,
+                json={
+                    "chat_id": CHAT_ID,
+                    "text": chunk,
+                    "disable_web_page_preview": True,
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            result = response.json()
+            if not result.get("ok"):
+                raise RuntimeError(str(result))
+        log.info("Telegram message sent")
+        return True
+    except Exception as exc:
+        log.exception("Telegram send failed: %s", exc)
+        return False
+
+
+# ==========================================================
+# INSTRUMENT UNIVERSE
+# ==========================================================
+
+def get_all_stocks():
+    stocks = []
+    errors = []
+
+    try:
+        stocks.extend(get_nse_stocks())
+    except Exception as exc:
+        errors.append(f"NSE list error: {exc}")
+        log.exception("NSE stock list failed")
+
+    try:
+        stocks.extend(get_bse_stocks())
+    except Exception as exc:
+        errors.append(f"BSE list error: {exc}")
+        log.exception("BSE stock list failed")
+
+    # Remove duplicate exchange/ticker entries without dropping NSE/BSE listings.
+    unique = {}
+    for item in stocks:
+        unique[(item["exchange"], item["ticker"])] = item
+
+    stocks = list(unique.values())
+    if not stocks:
+        raise RuntimeError("Both NSE and BSE instrument lists are empty. " + " | ".join(errors))
+
+    return stocks, errors
+
+
+# ==========================================================
+# SCAN ENGINE
+# ==========================================================
+
+def scan_market():
+    scan_date = today_ist().isoformat()
+    stocks, list_errors = get_all_stocks()
+
+    counters = {
+        "total": len(stocks),
+        "technical_matches": 0,
+        "market_cap_rejected": 0,
+        "market_cap_unavailable": 0,
+        "missing_data": 0,
+        "stale_data": 0,
+        "insufficient_history": 0,
+        "batch_errors": 0,
+        "other_rejected": 0,
+    }
+
+    matches = []
+    rejection_reasons = {}
+
+    for offset in range(0, len(stocks), BATCH_SIZE):
+        batch = stocks[offset:offset + BATCH_SIZE]
+        tickers = [item["ticker"] for item in batch]
+        log.info(
+            "Downloading batch %d-%d of %d",
+            offset + 1, offset + len(batch), len(stocks)
+        )
+
+        raw = download_batch(tickers)
+        if raw is None or raw.empty:
+            counters["batch_errors"] += 1
+            counters["missing_data"] += len(batch)
+            log.error("Batch download failed: %s", ", ".join(tickers))
+            time.sleep(REQUEST_PAUSE_SECONDS)
+            continue
+
+        for record in batch:
+            ticker = record["ticker"]
+            data = get_ticker_data(raw, ticker)
+
+            if data is None or data.empty:
+                counters["missing_data"] += 1
+                rejection_reasons["Missing price data"] = (
+                    rejection_reasons.get("Missing price data", 0) + 1
+                )
+                continue
+
+            fresh, latest_date, age = check_freshness(data)
+            if not fresh:
+                counters["stale_data"] += 1
+                rejection_reasons["Stale price data"] = (
+                    rejection_reasons.get("Stale price data", 0) + 1
+                )
+                continue
+
+            enough, rows, days = check_history(data)
+            if not enough:
+                counters["insufficient_history"] += 1
+                rejection_reasons["Insufficient 2Y history"] = (
+                    rejection_reasons.get("Insufficient 2Y history", 0) + 1
+                )
+                continue
+
+            result, reason = check_stock(record, data)
+            if result is None:
+                if reason == "Insufficient 2Y history":
+                    counters["insufficient_history"] += 1
+                else:
+                    counters["other_rejected"] += 1
+                rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
+                continue
+
+            counters["technical_matches"] += 1
+
+            cap_info = get_stock_info(ticker)
+            if not cap_info or not cap_info.get("available"):
+                counters["market_cap_unavailable"] += 1
+                continue
+
+            if not cap_info.get("eligible"):
+                counters["market_cap_rejected"] += 1
+                continue
+
+            result["market_cap_cr"] = cap_info["market_cap_cr"]
+            result["sector"] = cap_info.get("sector", "Unknown")
+            result["industry"] = cap_info.get("industry", "Unknown")
+            matches.append(result)
+
+        time.sleep(REQUEST_PAUSE_SECONDS)
+
+    matches.sort(
+        key=lambda x: (x["high_distance"], x["volume_dryup"], x["doji_body"])
+    )
+
+    return scan_date, matches, counters, rejection_reasons, list_errors
+
+
+# ==========================================================
+# TELEGRAM REPORT
+# ==========================================================
+
+def build_report(scan_date, matches, counters, rejection_reasons, list_errors):
+    latest_dates = sorted({item["data_date"] for item in matches})
+    latest_market_data = latest_dates[-1] if latest_dates else "See scanner log"
+
+    lines = [
+        "MY TRADING PRO - NSE + BSE VCP DAILY SCANNER",
+        f"Scan date: {scan_date}",
+        f"Latest matched data date: {latest_market_data}",
+        f"Total instruments: {counters['total']}",
+        f"Final matches: {len(matches)}",
+        f"Technical matches: {counters['technical_matches']}",
+        f"Market-cap rejected: {counters['market_cap_rejected']}",
+        f"Market-cap unavailable: {counters['market_cap_unavailable']}",
+        f"Missing data: {counters['missing_data']}",
+        f"Stale data: {counters['stale_data']}",
+        f"Insufficient 2Y history: {counters['insufficient_history']}",
+        f"Batch errors: {counters['batch_errors']}",
+        "",
+    ]
+
+    if list_errors:
+        lines.append("INSTRUMENT LIST WARNINGS:")
+        lines.extend(f"- {err}" for err in list_errors)
+        lines.append("")
+
+    if not matches:
+        lines.extend([
+            "NO MATCH FOUND",
+            "Aaj scanner ki sabhi conditions pass karne wala koi stock nahi mila.",
+            "Scanner successfully completed; 0 matches is a valid result.",
+        ])
+    else:
+        lines.append("MATCHED STOCKS:")
+        for number, item in enumerate(matches, 1):
+            contraction_text = " -> ".join(
+                f"{value}%" for value in item["contractions"]
+            )
+            lines.extend([
+                "",
+                f"{number}. {item['exchange']}:{item['symbol']}",
+                f"Price: {item['price']}",
+                f"52W High se neeche: {item['high_distance']}%",
+                f"Green Doji: {item['doji_type']} ({item['doji_body']}%)",
+                f"Contractions (oldest to newest): {contraction_text}",
+                f"Volume dry-up ratio: {item['volume_dryup']}",
+                f"20D return: {item['return_20d']}%",
+                f"ATR: {item['atr_pct']}%",
+                f"Choppiness: {item['choppiness']}",
+                f"Market cap: Rs {item['market_cap_cr']} Cr",
+                f"Sector: {item['sector']}",
+                f"Data date: {item['data_date']}",
+            ])
+
+    if rejection_reasons:
+        lines.extend(["", "TOP REJECTION REASONS:"])
+        for reason, count in sorted(
+            rejection_reasons.items(), key=lambda pair: pair[1], reverse=True
+        )[:8]:
+            lines.append(f"- {reason}: {count}")
+
+    lines.extend([
+        "",
+        "Note: Scanner output is for research only, not a buy/sell recommendation."
+    ])
+    return "\n".join(lines)
+
+
+# ==========================================================
+# MAIN
+# ==========================================================
+
+def main():
+    started = time.time()
+    log.info("========== SCANNER STARTED ==========")
+
+    try:
+        scan_date, matches, counters, reasons, list_errors = scan_market()
+        report = build_report(
+            scan_date, matches, counters, reasons, list_errors
+        )
+
+        log.info("\n%s", report)
+        telegram_ok = send_telegram(report)
+
+        log.info(
+            "Completed: matches=%d, telegram_sent=%s, elapsed=%.1f sec",
+            len(matches), telegram_ok, time.time() - started
+        )
+        return 0
+
+    except Exception as exc:
+        log.exception("Scanner failed: %s", exc)
+        error_message = (
+            "MY TRADING PRO SCANNER ERROR\n"
+            f"Date: {today_ist()}\n"
+            f"Error: {str(exc)[:2500]}"
+        )
+        send_telegram(error_message)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+ 
