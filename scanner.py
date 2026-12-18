@@ -1,9 +1,10 @@
+
 import io
 import os
 import time
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -11,35 +12,63 @@ import requests
 import yfinance as yf
 
 # ==========================================================
-# MY TRADING PRO - NSE DAILY SCANNER
-# Daily data | 2Y history | Custom Green balanced-wick candle (3 body sizes allowed)
-# Within 15% of 52-week high | Any EMA 20/50/100/200 within 1%
-# Market cap: Rs 1,000-1,00,000 crore | Telegram report
+# MY TRADING PRO - NSE + BSE ADVANCED DAILY SCANNER
+# VCP + PRICE CONTRACTION + VOLUME DRY-UP + GREEN DOJI
 # ==========================================================
 
 IST = ZoneInfo("Asia/Kolkata")
+
 NSE_URLS = [
     "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
     "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
 ]
+
+BSE_URLS = [
+    "https://www.bseindia.com/downloads1/Equity.csv",
+]
+
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
+# MARKET CAP
 MIN_CAP_CR = 1000
 MAX_CAP_CR = 100000
-DOJI_WICK_RATIO_MAX = 1.5  # wicks may differ by up to 50%; body size is unrestricted
-EMA_DISTANCE_LIMIT = 1.0
-HIGH_DISTANCE_LIMIT = 15.0
+
+# HISTORY
 PRICE_PERIOD = "2y"
-MIN_HISTORY_CALENDAR_DAYS = 700
 MIN_HISTORY_ROWS = 450
-MIN_EMA_ROWS = 200
+MIN_HISTORY_DAYS = 700
 MAX_DATA_AGE_DAYS = 7
-BATCH_SIZE = 50
+
+# 52 WEEK HIGH
+HIGH_DISTANCE_LIMIT = 15.0
+
+# DOJI
+DOJI_BODY_MAX = 5.0
+
+# VCP
+VCP_LOOKBACK = 60
+VCP_WINDOW = 10
+VCP_MIN_CONTRACTIONS = 3
+VOLUME_AVG_PERIOD = 20
+VOLUME_DRYUP_RATIO = 0.80
+
+# MOMENTUM
+MIN_ATR_PERCENT = 2.0
+MIN_20D_RETURN = 0.0
+
+# CHOPPY CHART
+CHOPPY_PERIOD = 14
+MAX_CHOPPINESS = 61.8
+
+# VOLUME PRICE CONFIRMATION
+VOLUME_CONFIRMATION_RATIO = 1.20
+
+# DOWNLOAD
+BATCH_SIZE = 40
 REQUEST_PAUSE_SECONDS = 2
-DOWNLOAD_TIMEOUT_SECONDS = 60
 DOWNLOAD_RETRIES = 2
-SINGLE_TICKER_PAUSE_SECONDS = 0.25
+DOWNLOAD_TIMEOUT = 60
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,26 +78,27 @@ logging.basicConfig(
         logging.FileHandler("scanner.log", encoding="utf-8"),
     ],
 )
-log = logging.getLogger("my_trading_pro")
 
+log = logging.getLogger("MY_TRADING_PRO")
+
+
+# ==========================================================
+# BASIC FUNCTIONS
+# ==========================================================
 
 def today_ist():
     return datetime.now(IST).date()
 
 
 def make_session():
-    # Prefer browser-like TLS fingerprint; fall back to standard requests.
-    try:
-        from curl_cffi import requests as browser_requests
-        session = browser_requests.Session(impersonate="chrome")
-    except Exception:
-        session = requests.Session()
+    session = requests.Session()
     session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "text/csv,application/json,text/plain,*/*",
-        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/csv,application/json,*/*",
         "Referer": "https://www.nseindia.com/",
-        "Origin": "https://www.nseindia.com",
     })
     return session
 
@@ -77,110 +107,248 @@ def clean_text(value):
     if pd.isna(value):
         return ""
     value = str(value).strip()
-    return "" if value.lower() in ("nan", "none", "null") else value
+    if value.lower() in ("nan", "none", "null"):
+        return ""
+    return value
 
 
-def get_nse_stocks(session):
+def download_csv(session, urls):
     last_error = None
-    # Warm up NSE cookies before requesting the equity master file.
-    for home in ("https://www.nseindia.com/", "https://www.nseindia.com/market-data/live-equity-market"):
-        try:
-            session.get(home, timeout=25)
-        except Exception as exc:
-            log.warning("NSE warm-up failed: %s", exc)
-    for url in NSE_URLS:
+
+    for url in urls:
         try:
             response = session.get(url, timeout=40)
             response.raise_for_status()
+
             df = pd.read_csv(io.BytesIO(response.content))
-            df.columns = [str(c).strip().upper() for c in df.columns]
-            if not {"SERIES", "SYMBOL"}.issubset(df.columns):
-                raise ValueError("NSE CSV missing SERIES/SYMBOL")
-            df = df[df["SERIES"].astype(str).str.strip().str.upper() == "EQ"]
-            isin_col = next((c for c in df.columns if "ISIN" in c), None)
-            stocks = []
-            for _, row in df.iterrows():
-                symbol = clean_text(row.get("SYMBOL"))
-                if symbol:
-                    stocks.append({"symbol": symbol, "ticker": symbol + ".NS",
-                                   "exchange": "NSE",
-                                   "isin": clean_text(row.get(isin_col, "")) if isin_col else ""})
-            if not stocks:
-                raise ValueError("NSE EQ list is empty")
-            log.info("NSE EQ instruments: %d", len(stocks))
-            return stocks
+            if not df.empty:
+                return df
+
         except Exception as exc:
             last_error = exc
-            log.warning("NSE source failed %s: %s", url, exc)
-    raise RuntimeError(f"NSE list unavailable; NSE may block GitHub Actions: {last_error}")
+            log.warning("CSV failed %s: %s", url, exc)
+
+    raise RuntimeError(str(last_error))
 
 
+# ==========================================================
+# NSE STOCK LIST
+# ==========================================================
 
+def get_nse_stocks():
+    session = make_session()
+
+    for home in (
+        "https://www.nseindia.com/",
+        "https://www.nseindia.com/market-data/live-equity-market",
+    ):
+        try:
+            session.get(home, timeout=25)
+        except Exception:
+            pass
+
+    df = download_csv(session, NSE_URLS)
+    df.columns = [str(c).strip().upper() for c in df.columns]
+
+    if not {"SYMBOL", "SERIES"}.issubset(df.columns):
+        raise ValueError("Invalid NSE equity master")
+
+    df = df[
+        df["SERIES"].astype(str).str.strip().str.upper() == "EQ"
+    ]
+
+    stocks = []
+
+    for _, row in df.iterrows():
+        symbol = clean_text(row.get("SYMBOL"))
+
+        if not symbol:
+            continue
+
+        stocks.append({
+            "symbol": symbol,
+            "ticker": symbol + ".NS",
+            "exchange": "NSE",
+            "isin": clean_text(row.get("ISIN")),
+        })
+
+    if not stocks:
+        raise ValueError("NSE stock list empty")
+
+    log.info("NSE instruments: %d", len(stocks))
+    return stocks
+
+
+# ==========================================================
+# BSE STOCK LIST
+# ==========================================================
+
+def get_bse_stocks():
+    session = make_session()
+    df = download_csv(session, BSE_URLS)
+
+    df.columns = [
+        str(c).strip().upper().replace(" ", "")
+        for c in df.columns
+    ]
+
+    code_col = next(
+        (c for c in df.columns
+         if c in ("SECURITYCODE", "SC_CODE", "SCRIPCODE")),
+        None
+    )
+
+    symbol_col = next(
+        (c for c in df.columns
+         if c in ("SECURITYID", "SC_NAME", "SCRIPID")),
+        None
+    )
+
+    isin_col = next(
+        (c for c in df.columns if "ISIN" in c),
+        None
+    )
+
+    if not code_col or not symbol_col:
+        raise ValueError(
+            "BSE master format changed; cannot identify security columns"
+        )
+
+    stocks = []
+
+    for _, row in df.iterrows():
+        code = clean_text(row.get(code_col))
+        symbol = clean_text(row.get(symbol_col))
+
+        if not code.isdigit() or not symbol:
+            continue
+
+        if isin_col and clean_text(row.get(isin_col)) == "":
+            continue
+
+        stocks.append({
+            "symbol": symbol,
+            "ticker": code + ".BO",
+            "exchange": "BSE",
+            "isin": clean_text(row.get(isin_col)) if isin_col else "",
+        })
+
+    if not stocks:
+        raise ValueError("BSE stock list empty")
+
+    log.info("BSE instruments: %d", len(stocks))
+    return stocks
+
+
+# ==========================================================
+# PRICE DATA NORMALIZATION
+# ==========================================================
 
 def normalize_price_data(data):
-    if data is None or not isinstance(data, pd.DataFrame) or data.empty:
+    if data is None or not isinstance(data, pd.DataFrame):
         return None
+
+    if data.empty:
+        return None
+
     data = data.copy()
+
     if isinstance(data.columns, pd.MultiIndex):
         return None
+
     data.columns = [str(c).strip().title() for c in data.columns]
-    required = ["Open", "High", "Low", "Close"]
+
+    required = ["Open", "High", "Low", "Close", "Volume"]
+
     if not all(c in data.columns for c in required):
         return None
+
     try:
         idx = pd.to_datetime(data.index)
+
         if getattr(idx, "tz", None) is not None:
             idx = idx.tz_localize(None)
+
         data.index = idx
+
     except Exception:
         return None
+
     for col in required:
         data[col] = pd.to_numeric(data[col], errors="coerce")
+
     data = data.dropna(subset=required)
-    data = data[(data["Open"] > 0) & (data["High"] > 0) &
-                (data["Low"] > 0) & (data["Close"] > 0)]
-    data = data[data["High"] >= data[["Open", "Close", "Low"]].max(axis=1)]
-    data = data[data["Low"] <= data[["Open", "Close", "High"]].min(axis=1)]
-    data = data[~data.index.duplicated(keep="last")].sort_index()
+
+    data = data[
+        (data["Open"] > 0) &
+        (data["High"] > 0) &
+        (data["Low"] > 0) &
+        (data["Close"] > 0) &
+        (data["Volume"] > 0)
+    ]
+
+    data = data[
+        (data["High"] >= data[["Open", "Close", "Low"]].max(axis=1)) &
+        (data["Low"] <= data[["Open", "Close", "High"]].min(axis=1))
+    ]
+
+    data = data[~data.index.duplicated(keep="last")]
+    data = data.sort_index()
+
     return None if data.empty else data
 
 
 def get_ticker_data(prices, ticker):
     if prices is None or prices.empty:
         return None
+
     if not isinstance(prices.columns, pd.MultiIndex):
         return normalize_price_data(prices)
+
     for level in range(prices.columns.nlevels):
         try:
             if ticker in prices.columns.get_level_values(level):
-                extracted = prices.xs(ticker, axis=1, level=level, drop_level=True)
-                if isinstance(extracted.columns, pd.MultiIndex):
-                    extracted.columns = [
-                        x[-1] if isinstance(x, tuple) else x
-                        for x in extracted.columns
-                    ]
+                extracted = prices.xs(
+                    ticker, axis=1, level=level, drop_level=True
+                )
                 return normalize_price_data(extracted)
-        except (KeyError, ValueError, IndexError):
+        except Exception:
             continue
+
     return None
 
+
+# ==========================================================
+# YAHOO DOWNLOAD
+# ==========================================================
 
 def download_one_ticker(ticker):
     for attempt in range(DOWNLOAD_RETRIES + 1):
         try:
             raw = yf.download(
-                tickers=ticker, period=PRICE_PERIOD, interval="1d",
-                auto_adjust=True, progress=False, threads=False,
-                timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                ticker,
+                period=PRICE_PERIOD,
+                interval="1d",
+                auto_adjust=True,
+                progress=False,
+                threads=False,
+                timeout=DOWNLOAD_TIMEOUT,
             )
+
             cleaned = normalize_price_data(raw)
+
             if cleaned is not None:
                 return cleaned
+
         except Exception as exc:
-            log.warning("Single ticker %s attempt %d: %s",
-                        ticker, attempt + 1, exc)
+            log.warning(
+                "Download %s attempt %d: %s",
+                ticker, attempt + 1, exc
+            )
+
         if attempt < DOWNLOAD_RETRIES:
             time.sleep(2 * (attempt + 1))
+
     return None
 
 
@@ -188,268 +356,476 @@ def download_batch(tickers):
     for attempt in range(DOWNLOAD_RETRIES + 1):
         try:
             raw = yf.download(
-                tickers=tickers, period=PRICE_PERIOD, interval="1d",
-                group_by="ticker", auto_adjust=True, threads=False,
-                progress=False, timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                tickers=tickers,
+                period=PRICE_PERIOD,
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                progress=False,
+                threads=False,
+                timeout=DOWNLOAD_TIMEOUT,
             )
+
             if raw is not None and not raw.empty:
                 return raw
-            log.warning("Empty batch download attempt %d", attempt + 1)
+
         except Exception as exc:
-            log.warning("Batch attempt %d failed: %s", attempt + 1, exc)
+            log.warning("Batch attempt %d: %s", attempt + 1, exc)
+
         if attempt < DOWNLOAD_RETRIES:
             time.sleep(3 * (attempt + 1))
+
     return None
 
+
+# ==========================================================
+# DATA QUALITY
+# ==========================================================
 
 def check_freshness(data):
     if data is None or data.empty:
         return False, None, None
+
     latest = pd.Timestamp(data.index[-1]).date()
     age = (today_ist() - latest).days
+
     return 0 <= age <= MAX_DATA_AGE_DAYS, latest, age
 
 
-def check_two_year_history(data):
+def check_history(data):
     if data is None or data.empty:
         return False, 0, 0
+
     rows = len(data)
-    span = (pd.Timestamp(data.index[-1]).date() -
-            pd.Timestamp(data.index[0]).date()).days
-    return rows >= MIN_HISTORY_ROWS and span >= MIN_HISTORY_CALENDAR_DAYS, rows, span
+
+    days = (
+        pd.Timestamp(data.index[-1]).date() -
+        pd.Timestamp(data.index[0]).date()
+    ).days
+
+    return (
+        rows >= MIN_HISTORY_ROWS and
+        days >= MIN_HISTORY_DAYS,
+        rows,
+        days,
+    )
 
 
-def check_stock(symbol, data, exchange, ticker):
-    data = normalize_price_data(data)
-    if data is None:
-        return None, "Invalid/missing OHLC data"
-    enough, rows, span = check_two_year_history(data)
-    if not enough:
-        return None, f"Insufficient 2Y history (rows={rows}, days={span})"
-    if len(data) < MIN_EMA_ROWS:
-        return None, "Insufficient EMA history"
+# ==========================================================
+# GREEN DOJI - THREE BODY SIZES
+# ==========================================================
 
-    candle = data.iloc[-1]
-    op, hi, lo, close = map(float, (
-        candle["Open"], candle["High"], candle["Low"], candle["Close"]
-    ))
+def check_green_doji(candle):
+    op = float(candle["Open"])
+    hi = float(candle["High"])
+    lo = float(candle["Low"])
+    close = float(candle["Close"])
+
     candle_range = hi - lo
-    if candle_range <= 0 or close <= 0:
-        return None, "Invalid candle"
-    body_pct = abs(close - op) / candle_range * 100
+
+    if candle_range <= 0:
+        return None
+
     if close <= op:
-        return None, "Not green candle"
+        return None
 
-    # USER-APPROVED CUSTOM PATTERN (all 3 sketches):
-    # Green body, body centered by nearly equal upper/lower wicks.
-    # Body may be small, medium, or large; no body-percentage limit.
-    upper_wick = hi - max(op, close)
-    lower_wick = min(op, close) - lo
-    if upper_wick <= 0 or lower_wick <= 0:
-        return None, "Both upper and lower wicks are required"
-    wick_ratio = max(upper_wick, lower_wick) / min(upper_wick, lower_wick)
-    if wick_ratio > DOJI_WICK_RATIO_MAX:
-        return None, "Upper/lower wicks are not approximately equal"
+    body_pct = abs(close - op) / candle_range * 100
 
-    high_52 = float(data["High"].tail(252).max())
-    if high_52 <= 0:
-        return None, "Invalid 52-week high"
-    high_gap = (high_52 - close) / high_52 * 100
-    if high_gap < 0 or high_gap > HIGH_DISTANCE_LIMIT:
-        return None, "Outside 52-week-high range"
+    if body_pct > DOJI_BODY_MAX:
+        return None
 
-    close_series = data["Close"].astype(float)
-    ema_values, matched = {}, []
-    for period in (20, 50, 100, 200):
-        ema = float(close_series.ewm(span=period, adjust=False).mean().iloc[-1])
-        ema_values[str(period)] = round(ema, 2)
-        if ema > 0 and abs(close - ema) / ema * 100 <= EMA_DISTANCE_LIMIT:
-            matched.append(str(period))
-    if not matched:
-        return None, "No EMA within 1%"
+    if body_pct <= 1.5:
+        doji_type = "SMALL GREEN DOJI"
+    elif body_pct <= 3.0:
+        doji_type = "MEDIUM GREEN DOJI"
+    else:
+        doji_type = "LARGE GREEN DOJI"
 
     return {
-        "symbol": symbol, "exchange": exchange, "ticker": ticker,
-        "candle_pattern": "GREEN_BALANCED_WICK",
-        "price": round(close, 2), "emas": matched,
-        "ema_values": ema_values, "body": round(body_pct, 2),
-        "upper_wick": round(upper_wick, 4), "lower_wick": round(lower_wick, 4),
-        "wick_ratio": round(wick_ratio, 2),
-        "high_distance": round(high_gap, 2),
+        "type": doji_type,
+        "body_pct": round(body_pct, 2),
+    }
+
+
+# ==========================================================
+# 52 WEEK HIGH
+# ==========================================================
+
+def check_52_week_high(data):
+    high_52 = float(data["High"].tail(252).max())
+    close = float(data["Close"].iloc[-1])
+
+    if high_52 <= 0:
+        return False, None
+
+    gap = (high_52 - close) / high_52 * 100
+
+    return (
+        0 <= gap <= HIGH_DISTANCE_LIMIT,
+        round(gap, 2),
+    )
+
+
+# ==========================================================
+# PRICE MOMENTUM AND FAST MOVEMENT
+# ==========================================================
+
+def check_momentum(data):
+    close = data["Close"].astype(float)
+    high = data["High"].astype(float)
+    low = data["Low"].astype(float)
+
+    if len(data) < 150:
+        return None
+
+    close_now = float(close.iloc[-1])
+    close_20 = float(close.iloc[-21])
+    close_50 = float(close.iloc[-51])
+    close_150 = float(close.iloc[-151])
+
+    return_20 = (close_now / close_20 - 1) * 100
+
+    if return_20 <= MIN_20D_RETURN:
+        return None
+
+    # ATR percentage
+    previous_close = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs(),
+    ], axis=1).max(axis=1)
+
+    atr = float(tr.rolling(14).mean().iloc[-1])
+    atr_pct = atr / close_now * 100
+
+    if atr_pct < MIN_ATR_PERCENT:
+        return None
+
+    # Long-term positive trend
+    if close_50 <= close_150:
+        return None
+
+    return {
+        "return_20d": round(return_20, 2),
+        "atr_pct": round(atr_pct, 2),
+    }
+
+
+# ==========================================================
+# CHOPPINESS INDEX
+# ==========================================================
+
+def calculate_choppiness(data):
+    period = CHOPPY_PERIOD
+
+    high = data["High"].astype(float)
+    low = data["Low"].astype(float)
+    close = data["Close"].astype(float)
+
+    previous_close = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs(),
+    ], axis=1).max(axis=1)
+
+    tr_sum = tr.rolling(period).sum()
+    highest = high.rolling(period).max()
+    lowest = low.rolling(period).min()
+
+    denominator = highest - lowest
+
+    if denominator.iloc[-1] <= 0:
+        return None
+
+    value = (
+        100 *
+        (
+            __import__("math").log10(
+                tr_sum.iloc[-1] / denominator.iloc[-1]
+            )
+        ) /
+        __import__("math").log10(period)
+    )
+
+    return round(float(value), 2)
+
+
+# ==========================================================
+# VCP - PRICE CONTRACTION
+# ==========================================================
+
+def check_vcp(data):
+    if len(data) < VCP_LOOKBACK + 10:
+        return None
+
+    recent = data.iloc[-VCP_LOOKBACK - 1:-1]
+
+    window = VCP_WINDOW
+    contractions = []
+
+    # Divide the recent history into six sequential windows.
+    # Each newer window should have a smaller price range.
+    for end in range(len(recent), 0, -window):
+        start = max(0, end - window)
+        segment = recent.iloc[start:end]
+
+        if len(segment) < window:
+            continue
+
+        high = float(segment["High"].max())
+        low = float(segment["Low"].min())
+
+        if low <= 0:
+            return None
+
+        contractions.append((high - low) / low * 100)
+
+        if len(contractions) >= 4:
+            break
+
+    if len(contractions) < VCP_MIN_CONTRACTIONS:
+        return None
+
+    # Reverse: oldest to newest
+    contractions = list(reversed(contractions))
+
+    for i in range(1, len(contractions)):
+        if contractions[i] >= contractions[i - 1]:
+            return None
+
+    # Volume dry-up
+    volumes = data["Volume"].astype(float)
+
+    old_volume = float(
+        volumes.iloc[-30:-10].mean()
+    )
+
+    recent_volume = float(
+        volumes.iloc[-10:-1].mean()
+    )
+
+    if old_volume <= 0:
+        return None
+
+    dryup_ratio = recent_volume / old_volume
+
+    if dryup_ratio > VOLUME_DRYUP_RATIO:
+        return None
+
+    return {
+        "contractions": [
+            round(x, 2) for x in contractions
+        ],
+        "volume_dryup": round(dryup_ratio, 2),
+    }
+
+
+# ==========================================================
+# PRICE + VOLUME CONFIRMATION
+# ==========================================================
+
+def check_price_volume_confirmation(data):
+    close = data["Close"].astype(float)
+    volume = data["Volume"].astype(float)
+
+    if len(data) < 22:
+        return False, None
+
+    # VCP setup: latest Green Doji is expected to have lower volume.
+    # Breakout confirmation is evaluated separately when it occurs.
+    today_close = float(close.iloc[-1])
+    yesterday_close = float(close.iloc[-2])
+
+    average_volume = float(volume.iloc[-21:-1].mean())
+    today_volume = float(volume.iloc[-1])
+
+    if average_volume <= 0:
+        return False, None
+
+    volume_ratio = today_volume / average_volume
+
+    return (
+        today_close > yesterday_close,
+        round(volume_ratio, 2),
+    )
+
+
+# ==========================================================
+# TECHNICAL STOCK CHECK
+# ==========================================================
+
+def check_stock(record, data):
+    symbol = record["symbol"]
+    exchange = record["exchange"]
+    ticker = record["ticker"]
+
+    data = normalize_price_data(data)
+
+    if data is None:
+        return None, "Invalid OHLCV"
+
+    enough, rows, days = check_history(data)
+
+    if not enough:
+        return None, "Insufficient 2Y history"
+
+    # Last fully completed daily candle.
+    candle = data.iloc[-1]
+
+    # 1. Green Doji
+    doji = check_green_doji(candle)
+
+    if not doji:
+        return None, "Last candle is not Green Doji"
+
+    # 2. 52 Week High
+    high_ok, high_gap = check_52_week_high(data)
+
+    if not high_ok:
+        return None, "Outside 52W high range"
+
+    # 3. Momentum
+    momentum = check_momentum(data)
+
+    if not momentum:
+        return None, "Momentum/fast movement failed"
+
+    # 4. Clean chart
+    chop = calculate_choppiness(data)
+
+    if chop is None or chop >= MAX_CHOPPINESS:
+        return None, "Choppy chart"
+
+    # 5. VCP and volume dry-up
+    vcp = check_vcp(data)
+
+    if not vcp:
+        return None, "VCP/Volume dry-up failed"
+
+    # 6. Price and volume confirmation
+    price_up, volume_ratio = check_price_volume_confirmation(data)
+
+    if not price_up:
+        return None, "Price confirmation failed"
+
+    close = float(candle["Close"])
+
+    return {
+        "symbol": symbol,
+        "exchange": exchange,
+        "ticker": ticker,
+        "price": round(close, 2),
+        "doji_type": doji["type"],
+        "doji_body": doji["body_pct"],
+        "high_distance": high_gap,
+        "return_20d": momentum["return_20d"],
+        "atr_pct": momentum["atr_pct"],
+        "choppiness": chop,
+        "contractions": vcp["contractions"],
+        "volume_dryup": vcp["volume_dryup"],
+        "volume_ratio": volume_ratio,
         "data_date": str(pd.Timestamp(data.index[-1]).date()),
-        "history_rows": rows, "history_days": span,
+        "history_rows": rows,
+        "history_days": days,
     }, "Technical match"
 
 
-def check_market_cap(ticker):
+# ==========================================================
+# MARKET CAP AND SECTOR
+# ==========================================================
+
+def get_stock_info(ticker):
     try:
         info = yf.Ticker(ticker).get_info()
+
         cap = info.get("marketCap")
+
         if cap is None or float(cap) <= 0:
-            return False, None, "Market cap unavailable"
+            return None
+
         cap_cr = float(cap) / 10000000
-        return (MIN_CAP_CR <= cap_cr <= MAX_CAP_CR,
-                round(cap_cr, 2), "Checked")
+
+        if not MIN_CAP_CR <= cap_cr <= MAX_CAP_CR:
+            return None
+
+        return {
+            "market_cap_cr": round(cap_cr, 2),
+            "sector": str(info.get("sector") or "Unknown"),
+            "industry": str(info.get("industry") or "Unknown"),
+        }
+
     except Exception as exc:
-        return False, None, str(exc)
+        log.warning("Info failed %s: %s", ticker, exc)
+        return None
 
 
-def load_previous_results():
+def check_sector_strength(candidates):
+    """
+    Calculate average 20-day return of each represented sector.
+    Compare it with NIFTY 50 20-day return.
+
+    This is a sector proxy, not an official sector-index ranking.
+    """
+
+    if not candidates:
+        return []
+
     try:
-        with open("previous_scan.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def save_results(matches, scan_date):
-    # Keep a dated backup and latest comparison file.
-    payload = {
-        "scan_date": scan_date,
-        "matches": matches,
-    }
-    with open("previous_scan.json", "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    with open("latest_scan_backup.json", "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-
-
-def send_telegram_report(matches, scan_date, latest_date, total,
-                         counts, previous):
-    if not BOT_TOKEN or not CHAT_ID:
-        log.warning("Telegram secrets missing; report not sent")
-        return
-    old_symbols = {
-        x.get("ticker") for x in previous.get("matches", [])
-        if isinstance(x, dict)
-    }
-    lines = [
-        "MY TRADING PRO - NSE DAILY SCANNER",
-        f"Scan date: {scan_date}",
-        f"Latest market data: {latest_date}",
-        f"Total instruments: {total}",
-        f"Final matches: {len(matches)}",
-        f"Technical matches: {counts['technical']}",
-        f"Market-cap rejected: {counts['cap_rejected']}",
-        f"Market-cap unavailable: {counts['cap_unavailable']}",
-        f"Missing data: {counts['missing']}",
-        f"Stale data: {counts['stale']}",
-        f"Insufficient 2Y history: {counts['history']}",
-        f"Batch errors: {counts['batch_errors']}",
-        "",
-    ]
-    if not matches:
-        lines.append("No final matching stocks today.")
-    for item in matches:
-        status = "PREVIOUS MATCH" if item["ticker"] in old_symbols else "NEW MATCH"
-        lines.extend([
-            f"{status}: {item['exchange']} {item['symbol']}",
-            f"Ticker: {item['ticker']} | Price: Rs {item['price']}",
-            f"Market cap: Rs {item['market_cap_cr']} crore",
-            f"EMA within 1%: {', '.join(item['emas'])}",
-            f"EMA values: {item['ema_values']}",
-            f"Custom Green balanced-wick candle: {item['candle_pattern']}",
-            f"Body: {item['body']}% (no size limit) | Wick ratio: {item['wick_ratio']}",
-            f"Distance from 52W high: {item['high_distance']}%",
-            f"Data date: {item['data_date']}",
-            "",
-        ])
-
-    text = "\n".join(lines)
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    # Telegram text limit is 4096 characters.
-    chunks = [text[i:i + 3800] for i in range(0, len(text), 3800)]
-    for chunk in chunks:
-        response = requests.post(
-            url, data={"chat_id": CHAT_ID, "text": chunk}, timeout=30
+        benchmark = yf.download(
+            "^NSEI",
+            period="3mo",
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
         )
-        response.raise_for_status()
-        if not response.json().get("ok"):
-            raise RuntimeError("Telegram API rejected message")
-    log.info("Telegram report sent")
 
+        if benchmark is None or benchmark.empty:
+            log.warning("NIFTY benchmark unavailable")
+            return []
 
-def run_scanner():
-    started = time.time()
-    scan_date = str(today_ist())
-    log.info("MY TRADING PRO NSE SCANNER STARTED")
-    universe = get_nse_stocks(make_session())
-    total = len(universe)
-    matches = []
-    counts = {
-        "technical": 0, "cap_rejected": 0, "cap_unavailable": 0,
-        "missing": 0, "stale": 0, "history": 0, "batch_errors": 0,
-    }
-    latest_dates = []
+        if isinstance(benchmark.columns, pd.MultiIndex):
+            benchmark.columns = benchmark.columns.get_level_values(0)
 
-    for start in range(0, total, BATCH_SIZE):
-        batch = universe[start:start + BATCH_SIZE]
-        tickers = [r["ticker"] for r in batch]
-        prices = download_batch(tickers)
-        if prices is None or prices.empty:
-            counts["batch_errors"] += 1
-            log.warning("Batch failed; using individual downloads")
+        benchmark_close = benchmark["Close"].dropna()
 
-        for record in batch:
-            symbol, ticker, exchange = (
-                record["symbol"], record["ticker"], record["exchange"]
+        if len(benchmark_close) < 21:
+            return []
+
+        nifty_return = (
+            float(benchmark_close.iloc[-1]) /
+            float(benchmark_close.iloc[-21]) - 1
+        ) * 100
+
+    except Exception as exc:
+        log.warning("Benchmark error: %s", exc)
+        return []
+
+    sector_returns = {}
+
+    for item in candidates:
+        sector = item.get("sector", "Unknown")
+
+        if sector == "Unknown":
+            continue
+
+        ticker = item["ticker"]
+
+        try:
+            prices = yf.download(
+                ticker,
+                period="3mo",
+                interval="1d",
+                auto_adjust=True,
+                progress=False,
+                threads=False,
             )
-            try:
-                data = get_ticker_data(prices, ticker) if prices is not None else None
-                if data is None or data.empty:
-                    data = download_one_ticker(ticker)
-                    if data is not None:
-                        time.sleep(SINGLE_TICKER_PAUSE_SECONDS)
-                if data is None or data.empty:
-                    counts["missing"] += 1
-                    log.info("MISSING PRICE DATA: %s %s", exchange, symbol)
-                    continue
 
-                fresh, latest, age = check_freshness(data)
-                if not fresh:
-                    counts["stale"] += 1
-                    log.info("STALE DATA: %s %s (%s days)", exchange, symbol, age)
-                    continue
-                latest_dates.append(latest)
+            if prices is None or prices.empty:
+                continue
 
-                result, reason = check_stock(symbol, data, exchange, ticker)
-                if result is None:
-                    if reason.startswith("Insufficient 2Y history"):
-                        counts["history"] += 1
-                    continue
-                counts["technical"] += 1
-
-                cap_ok, cap_cr, cap_reason = check_market_cap(ticker)
-                if cap_cr is None:
-                    counts["cap_unavailable"] += 1
-                    log.info("MARKET CAP UNAVAILABLE: %s %s", exchange, symbol)
-                    continue
-                if not cap_ok:
-                    counts["cap_rejected"] += 1
-                    continue
-                result["market_cap_cr"] = cap_cr
-                matches.append(result)
-
-            except Exception:
-                counts["missing"] += 1
-                log.exception("STOCK ERROR: %s %s", exchange, symbol)
-
-        time.sleep(REQUEST_PAUSE_SECONDS)
-
-    # Rank only by transparent scanner criteria; not a buy/sell recommendation.
-    matches.sort(key=lambda x: (
-        x["high_distance"], x["body"], min(
-            abs(x["price"] - v) / v for v in x["ema_values"].values() if v > 0
-        )
-    ))
-    latest_date = str(max(latest_dates)) if latest_dates else "Unavailable"
-    previous = load_previous_results()
-    save_results(matches, scan_date)
-
-    log.info("Scan completed in %.1f seconds; matches=%d",
-             time.time() - started, len(matches))
-    send_telegram_report(matches, scan_date, latest_date, total, counts, previous)
-
-
-if __name__ == "__main__":
-    run_scanner()
+            if isinstance(prices.columns, pd.MultiIndex):
+            
