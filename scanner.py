@@ -630,7 +630,7 @@ def check_momentum(data):
     high = data["High"].astype(float)
     low = data["Low"].astype(float)
 
-    if len(data) < 150:
+    if len(data) < 151:
         return None
 
     close_now = float(close.iloc[-1])
@@ -740,4 +740,351 @@ def check_vcp(data):
         contractions.append((high - low) / low * 100)
 
         if len(contractions) >= 4:
-     
+            break
+
+    # We need at least three sequentially tighter ranges, oldest to newest.
+    if len(contractions) < VCP_MIN_CONTRACTIONS:
+        return None
+
+    recent_contractions = contractions[:VCP_MIN_CONTRACTIONS][::-1]
+    for older, newer in zip(recent_contractions, recent_contractions[1:]):
+        if newer >= older:
+            return None
+
+    # Volume should dry up during the contraction.
+    vol = data["Volume"].astype(float)
+    recent_vol = float(vol.iloc[-11:-1].mean())
+    baseline_vol = float(vol.iloc[-31:-11].mean())
+    if baseline_vol <= 0 or recent_vol > baseline_vol * VOLUME_DRYUP_RATIO:
+        return None
+
+    return {
+        "contractions": [round(x, 2) for x in recent_contractions],
+        "volume_dryup": round(recent_vol / baseline_vol, 2),
+    }
+
+
+# ==========================================================
+# TECHNICAL STOCK CHECK
+# ==========================================================
+
+def check_stock(data):
+    """Apply all daily-chart filters to one instrument."""
+    if data is None or len(data) < MIN_HISTORY_ROWS:
+        return None, "insufficient_history"
+
+    fresh, latest_date, age = check_freshness(data)
+    if not fresh:
+        return None, "stale_data"
+
+    history_ok, rows, days = check_history(data)
+    if not history_ok:
+        return None, "insufficient_history"
+
+    doji = check_green_doji(data.iloc[-1])
+    if not doji:
+        return None, "doji_rejected"
+
+    high_ok, high_gap = check_52_week_high(data)
+    if not high_ok:
+        return None, "52w_high_rejected"
+
+    momentum = check_momentum(data)
+    if not momentum:
+        return None, "momentum_rejected"
+
+    choppiness = calculate_choppiness(data)
+    if choppiness is None or choppiness > MAX_CHOPPINESS:
+        return None, "choppiness_rejected"
+
+    vcp = check_vcp(data)
+    if not vcp:
+        return None, "vcp_rejected"
+
+    # Optional relative-volume confirmation: today's volume must exceed
+    # the preceding 20-session average. This is deliberately checked after
+    # contraction volume dry-up, so both conditions describe different phases.
+    avg_volume = float(data["Volume"].iloc[-21:-1].mean())
+    today_volume = float(data["Volume"].iloc[-1])
+    volume_ratio = today_volume / avg_volume if avg_volume > 0 else 0
+    if volume_ratio < VOLUME_CONFIRMATION_RATIO:
+        return None, "volume_confirmation_rejected"
+
+    result = {
+        "latest_date": str(latest_date),
+        "close": round(float(data["Close"].iloc[-1]), 2),
+        "doji_type": doji["type"],
+        "doji_body_pct": doji["body_pct"],
+        "high_gap_pct": high_gap,
+        "return_20d_pct": momentum["return_20d"],
+        "atr_pct": momentum["atr_pct"],
+        "choppiness": choppiness,
+        "contractions": vcp["contractions"],
+        "volume_dryup_ratio": vcp["volume_dryup"],
+        "volume_confirmation_ratio": round(volume_ratio, 2),
+        "history_rows": rows,
+        "history_days": days,
+    }
+    return result, "matched"
+
+
+# ==========================================================
+# MARKET CAP
+# ==========================================================
+
+def get_market_cap_crore(ticker):
+    """Return market cap in INR crore; None when Yahoo does not supply INR cap."""
+    try:
+        info = yf.Ticker(ticker).get_info()
+        cap = info.get("marketCap")
+        currency = str(info.get("currency", "")).upper()
+        if cap is None or currency != "INR":
+            return None
+        return float(cap) / 10_000_000
+    except Exception as exc:
+        log.warning("Market cap unavailable for %s: %s", ticker, exc)
+        return None
+
+
+def apply_market_cap(stock, result, stats):
+    cap = get_market_cap_crore(stock["ticker"])
+    if cap is None:
+        stats["market_cap_unavailable"] += 1
+        # The configured market-cap band is a required filter. If cap data is
+        # unavailable, do not label the stock as a final match.
+        result["market_cap_cr"] = None
+        return False
+    result["market_cap_cr"] = round(cap, 2)
+    if not (MIN_CAP_CR <= cap <= MAX_CAP_CR):
+        stats["market_cap_rejected"] += 1
+        return False
+    return True
+
+
+# ==========================================================
+# TELEGRAM
+# ==========================================================
+
+def send_telegram_message(message):
+    if not BOT_TOKEN or not CHAT_ID:
+        log.error("Telegram credentials missing: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
+        return False
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    try:
+        response = requests.post(
+            url,
+            json={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": True},
+            timeout=25,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload))
+        return True
+    except Exception as exc:
+        log.exception("Telegram send failed: %s", exc)
+        return False
+
+
+def split_telegram_text(message, limit=3900):
+    """Split Telegram text safely, including a single unusually long line."""
+    chunks = []
+    current = ""
+
+    for original_line in message.splitlines() or [""]:
+        line = original_line
+
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+
+        candidate = line if not current else current + "\\n" + line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+
+    if current:
+        chunks.append(current)
+
+    return chunks
+
+
+# ==========================================================
+# SCANNER ENGINE
+# ==========================================================
+
+def new_stats():
+    return {
+        "total_instruments": 0,
+        "technical_matches": 0,
+        "final_matches": 0,
+        "market_cap_rejected": 0,
+        "market_cap_unavailable": 0,
+        "missing_data": 0,
+        "stale_data": 0,
+        "insufficient_history": 0,
+        "batch_errors": 0,
+        "doji_rejected": 0,
+        "52w_high_rejected": 0,
+        "momentum_rejected": 0,
+        "choppiness_rejected": 0,
+        "vcp_rejected": 0,
+        "volume_confirmation_rejected": 0,
+    }
+
+
+def increment_rejection(stats, reason):
+    if reason in stats:
+        stats[reason] += 1
+    elif reason == "stale_data":
+        stats["stale_data"] += 1
+    elif reason == "insufficient_history":
+        stats["insufficient_history"] += 1
+
+
+def scan_exchange(stocks, stats):
+    matches = []
+    stats["total_instruments"] += len(stocks)
+    tickers = [s["ticker"] for s in stocks]
+
+    for offset in range(0, len(tickers), BATCH_SIZE):
+        batch_stocks = stocks[offset:offset + BATCH_SIZE]
+        batch_tickers = [s["ticker"] for s in batch_stocks]
+        log.info("Downloading batch %d-%d of %d", offset + 1,
+                 min(offset + len(batch_tickers), len(tickers)), len(tickers))
+        raw = download_batch(batch_tickers)
+
+        if raw is None or raw.empty:
+            stats["batch_errors"] += 1
+            log.warning("Batch returned no data; retrying tickers individually")
+            for stock in batch_stocks:
+                data = download_one_ticker(stock["ticker"])
+                if data is None:
+                    stats["missing_data"] += 1
+                    continue
+                result, reason = check_stock(data)
+                if result:
+                    stats["technical_matches"] += 1
+                    if apply_market_cap(stock, result, stats):
+                        result.update({"symbol": stock["symbol"], "ticker": stock["ticker"], "exchange": stock["exchange"]})
+                        matches.append(result)
+                else:
+                    increment_rejection(stats, reason)
+            time.sleep(REQUEST_PAUSE_SECONDS)
+            continue
+
+        for stock in batch_stocks:
+            data = get_ticker_data(raw, stock["ticker"])
+            if data is None:
+                stats["missing_data"] += 1
+                continue
+
+            result, reason = check_stock(data)
+            if result is None:
+                increment_rejection(stats, reason)
+                continue
+
+            stats["technical_matches"] += 1
+            if not apply_market_cap(stock, result, stats):
+                continue
+            result.update({
+                "symbol": stock["symbol"],
+                "ticker": stock["ticker"],
+                "exchange": stock["exchange"],
+            })
+            matches.append(result)
+
+        time.sleep(REQUEST_PAUSE_SECONDS)
+
+    return matches
+
+
+def format_report(matches, stats, scan_date):
+    lines = [
+        "MY TRADING PRO - NSE + BSE VCP DAILY SCANNER",
+        f"Scan date: {scan_date}",
+        f"Latest market data: {max((m['latest_date'] for m in matches), default='See data-quality counters')}",
+        f"Total instruments: {stats['total_instruments']}",
+        f"Final matches: {len(matches)}",
+        f"Technical matches: {stats['technical_matches']}",
+        f"Market-cap rejected: {stats['market_cap_rejected']}",
+        f"Market-cap unavailable: {stats['market_cap_unavailable']}",
+        f"Missing data: {stats['missing_data']}",
+        f"Stale data: {stats['stale_data']}",
+        f"Insufficient 2Y history: {stats['insufficient_history']}",
+        f"Batch errors: {stats['batch_errors']}",
+        "",
+    ]
+
+    if not matches:
+        lines.append("NO MATCH FOUND TODAY - 0 stocks passed all scanner conditions.")
+        return "\n".join(lines)
+
+    for index, item in enumerate(matches, 1):
+        cap_text = "Unavailable" if item["market_cap_cr"] is None else f"₹{item['market_cap_cr']:,.0f} Cr"
+        contractions = " > ".join(f"{x:.2f}%" for x in item["contractions"])
+        lines.extend([
+            f"{index}. {item['exchange']} {item['symbol']} ({item['ticker']})",
+            f"Close: {item['close']} | Market cap: {cap_text}",
+            f"52W high gap: {item['high_gap_pct']}% | Doji: {item['doji_type']} ({item['doji_body_pct']}%)",
+            f"20D return: {item['return_20d_pct']}% | ATR: {item['atr_pct']}% | Choppiness: {item['choppiness']}",
+            f"VCP contraction ranges: {contractions}",
+            f"Volume dry-up: {item['volume_dryup_ratio']} | Today's volume ratio: {item['volume_confirmation_ratio']}",
+            f"Data date: {item['latest_date']}",
+            "",
+        ])
+    return "\n".join(lines)
+
+
+def main():
+    started = time.time()
+    scan_date = today_ist().isoformat()
+    stats = new_stats()
+    all_matches = []
+
+    log.info("Starting NSE + BSE daily VCP scanner")
+    try:
+        nse_stocks = get_nse_stocks()
+        all_matches.extend(scan_exchange(nse_stocks, stats))
+    except Exception as exc:
+        log.exception("NSE scan failed: %s", exc)
+        stats["batch_errors"] += 1
+
+    try:
+        bse_stocks = get_bse_stocks()
+        all_matches.extend(scan_exchange(bse_stocks, stats))
+    except Exception as exc:
+        log.exception("BSE scan failed: %s", exc)
+        stats["batch_errors"] += 1
+
+    # De-duplicate same underlying ISIN/scrip if it appears on both exchanges.
+    unique = {}
+    for item in all_matches:
+        key = (item["exchange"], item["ticker"])
+        unique[key] = item
+    all_matches = list(unique.values())
+    stats["final_matches"] = len(all_matches)
+
+    report = format_report(all_matches, stats, scan_date)
+    log.info("\n%s", report)
+
+    # Always send a report, including the explicit zero-match case.
+    telegram_ok = True
+    for part in split_telegram_text(report):
+        if not send_telegram_message(part):
+            telegram_ok = False
+            break
+
+    elapsed = round(time.time() - started, 1)
+    log.info("Scanner finished in %s seconds | Telegram sent: %s", elapsed, telegram_ok)
+
+
+if __name__ == "__main__":
+    main()
+ 
