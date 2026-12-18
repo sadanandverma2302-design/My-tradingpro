@@ -828,4 +828,20 @@ def check_sector_strength(candidates):
                 continue
 
             if isinstance(prices.columns, pd.MultiIndex):
-            
+                prices.columns = prices.columns.get_level_values(0)
+
+            series = prices["Close"].dropna()
+
+            if len(series) < 21:
+                continue
+
+            ret = (
+                float(series.iloc[-1]) /
+                float(series.iloc[-21]) - 1
+            ) * 100
+
+            sector_returns.setdefault(sector, []).append(ret)
+
+        except Exception as exc:
+            log.warning("Sector data failed for %s: %s", ticker, exc)
+            continue
