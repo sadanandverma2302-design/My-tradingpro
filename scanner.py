@@ -740,4 +740,4 @@ def check_vcp(data):
         contractions.append((high - low) / low * 100)
 
         if len(contractions) >= 4:
-     
+            break
