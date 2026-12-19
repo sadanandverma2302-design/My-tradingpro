@@ -55,9 +55,12 @@ SHORT_BASE_MAX_RANGE_PCT = 10.0
 
 # DOWNLOAD
 BATCH_SIZE = 40
+BSE_BATCH_SIZE = 10  # Smaller BSE batches isolate symbols that Yahoo cannot serve.
 REQUEST_PAUSE_SECONDS = 2
 DOWNLOAD_RETRIES = 2
 DOWNLOAD_TIMEOUT = 60
+BSE_DOWNLOAD_RETRIES = 1
+BSE_DOWNLOAD_TIMEOUT = 30
 
 logging.basicConfig(
     level=logging.INFO,
@@ -507,8 +510,8 @@ def download_one_ticker(ticker, interval="1d"):
     return None
 
 
-def download_batch(tickers, interval="1d"):
-    for attempt in range(DOWNLOAD_RETRIES + 1):
+def download_batch(tickers, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOWNLOAD_TIMEOUT):
+    for attempt in range(retries + 1):
         try:
             raw = yf.download(
                 tickers=tickers,
@@ -517,8 +520,8 @@ def download_batch(tickers, interval="1d"):
                 group_by="ticker",
                 auto_adjust=True,
                 progress=False,
-                threads=False,
-                timeout=DOWNLOAD_TIMEOUT,
+                threads=True,
+                timeout=timeout,
             )
 
             if raw is not None and not raw.empty:
@@ -527,8 +530,8 @@ def download_batch(tickers, interval="1d"):
         except Exception as exc:
             log.warning("Batch attempt %d: %s", attempt + 1, exc)
 
-        if attempt < DOWNLOAD_RETRIES:
-            time.sleep(3 * (attempt + 1))
+        if attempt < retries:
+            time.sleep(2)
 
     return None
 
@@ -830,59 +833,92 @@ def increment_rejection(stats, reason):
         stats["insufficient_history"] += 1
 
 
+def _process_one_stock(stock, data, stats, matches, timeframe="1d"):
+    """Process one symbol without allowing a bad row to stop its exchange scan."""
+    if data is None:
+        stats["missing_data"] += 1
+        return
+
+    result, reason = check_stock(data, timeframe=timeframe)
+    if result is None:
+        increment_rejection(stats, reason)
+        return
+
+    stats["technical_matches"] += 1
+    if not apply_market_cap(stock, result, stats):
+        return
+
+    result.update({
+        "symbol": stock["symbol"],
+        "ticker": stock["ticker"],
+        "exchange": stock["exchange"],
+    })
+    matches.append(result)
+
+
 def scan_exchange(stocks, stats, timeframe="1d"):
+    """Scan in batches. For BSE, skip unavailable symbols and continue."""
     matches = []
     stats["total_instruments"] += len(stocks)
+    if not stocks:
+        return matches
+
+    exchange = stocks[0].get("exchange", "exchange")
+    batch_size = BSE_BATCH_SIZE if exchange == "BSE" else BATCH_SIZE
     tickers = [s["ticker"] for s in stocks]
 
-    for offset in range(0, len(tickers), BATCH_SIZE):
-        batch_stocks = stocks[offset:offset + BATCH_SIZE]
+    for offset in range(0, len(tickers), batch_size):
+        batch_stocks = stocks[offset:offset + batch_size]
         batch_tickers = [s["ticker"] for s in batch_stocks]
-        log.info("Downloading batch %d-%d of %d", offset + 1,
-                 min(offset + len(batch_tickers), len(tickers)), len(tickers))
-        raw = download_batch(batch_tickers, interval=timeframe)
+        log.info(
+            "Downloading %s batch %d-%d of %d",
+            exchange, offset + 1,
+            min(offset + len(batch_tickers), len(tickers)), len(tickers),
+        )
+
+        try:
+            if exchange == "BSE":
+                raw = download_batch(
+                    batch_tickers, interval=timeframe,
+                    retries=BSE_DOWNLOAD_RETRIES,
+                    timeout=BSE_DOWNLOAD_TIMEOUT,
+                )
+            else:
+                raw = download_batch(batch_tickers, interval=timeframe)
+        except Exception as exc:
+            raw = None
+            log.exception("%s batch download raised an error: %s", exchange, exc)
 
         if raw is None or raw.empty:
             stats["batch_errors"] += 1
-            log.warning("Batch returned no data; retrying tickers individually")
-            for stock in batch_stocks:
-                data = download_one_ticker(stock["ticker"], interval=timeframe)
-                if data is None:
-                    stats["missing_data"] += 1
-                    continue
-                result, reason = check_stock(data, timeframe=timeframe)
-                if result:
-                    stats["technical_matches"] += 1
-                    if apply_market_cap(stock, result, stats):
-                        result.update({"symbol": stock["symbol"], "ticker": stock["ticker"], "exchange": stock["exchange"]})
-                        matches.append(result)
-                else:
-                    increment_rejection(stats, reason)
-            time.sleep(REQUEST_PAUSE_SECONDS)
+            log.warning(
+                "%s batch %d-%d unavailable; skipping this batch and continuing",
+                exchange, offset + 1, offset + len(batch_tickers),
+            )
             continue
 
         for stock in batch_stocks:
-            data = get_ticker_data(raw, stock["ticker"])
-            if data is None:
-                stats["missing_data"] += 1
-                continue
+            try:
+                data = get_ticker_data(raw, stock["ticker"])
+                if data is None:
+                    if exchange == "BSE":
+                        # Do not let one unavailable BSE symbol trigger a long
+                        # individual retry loop or stop the remaining scan.
+                        stats["missing_data"] += 1
+                        log.info("Skipping unavailable BSE symbol: %s", stock["ticker"])
+                        continue
+                    log.warning("No batch data for %s; trying individual download", stock["ticker"])
+                    data = download_one_ticker(stock["ticker"], interval=timeframe)
+                _process_one_stock(stock, data, stats, matches, timeframe)
+            except Exception as exc:
+                stats["batch_errors"] += 1
+                log.exception(
+                    "Symbol processing failed for %s: %s",
+                    stock.get("ticker", "unknown"), exc,
+                )
 
-            result, reason = check_stock(data, timeframe=timeframe)
-            if result is None:
-                increment_rejection(stats, reason)
-                continue
-
-            stats["technical_matches"] += 1
-            if not apply_market_cap(stock, result, stats):
-                continue
-            result.update({
-                "symbol": stock["symbol"],
-                "ticker": stock["ticker"],
-                "exchange": stock["exchange"],
-            })
-            matches.append(result)
-
-        time.sleep(REQUEST_PAUSE_SECONDS)
+        if offset + batch_size < len(tickers):
+            time.sleep(REQUEST_PAUSE_SECONDS)
 
     return matches
 
@@ -904,11 +940,14 @@ def format_report(matches, stats, scan_date):
         "",
     ]
 
+    if stats.get("exchange_failures"):
+        lines.append("EXCHANGE WARNINGS:")
+        lines.extend(f"Exchange error: {failure}" for failure in stats["exchange_failures"])
+        lines.append("")
+
     if not matches:
         if stats.get("exchange_failures") or stats["total_instruments"] == 0:
             lines.append("SCAN INCOMPLETE - exchange data/list retrieval failed; this is not a confirmed zero-match result.")
-            for failure in stats.get("exchange_failures", []):
-                lines.append(f"Exchange error: {failure}")
         else:
             lines.append("NO MATCH FOUND TODAY - 0 stocks passed all scanner conditions.")
         return "\n".join(lines)
