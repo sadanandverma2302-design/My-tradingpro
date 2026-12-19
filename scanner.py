@@ -275,15 +275,22 @@ def get_bse_stocks():
                     try:
                         content = archive.read(member)
                         candidate = _read_bse_master_member(content, member)
-                        if candidate.shape[1] >= 5:
+                        # Prefer the full BSE equity master (standard layout has
+                        # 64 fields). Do not accidentally accept a smaller
+                        # auxiliary CSV/TXT file from the same ZIP archive.
+                        if candidate.shape[1] >= 64:
                             parsed = candidate
+                            log.info(
+                                "BSE master member selected: %s | rows: %d | columns: %d",
+                                member, len(candidate), candidate.shape[1]
+                            )
                             break
                     except Exception as exc:
                         parse_errors.append(f"{member}: {exc}")
 
                 if parsed is None:
                     raise ValueError(
-                        "No readable equity master found in SCRIP.ZIP. "
+                        "No full BSE equity master (64+ columns) found in SCRIP.ZIP. "
                         + "; ".join(parse_errors[:3])
                     )
 
@@ -636,6 +643,14 @@ def check_short_consolidation(data):
     if total_range > SHORT_BASE_MAX_RANGE_PCT or second_range >= first_range:
         return None
 
+    # Allow up to 4 red candles in the 8-session base.
+    # The selected signal candle must still be a green balanced-wick candle.
+    red_candles = (
+        base["Close"].astype(float) < base["Open"].astype(float)
+    ).sum()
+    if red_candles > 4:
+        return None
+
     found_candle = None
     found_date = None
     for idx, candle in base.iloc[::-1].iterrows():
@@ -649,6 +664,7 @@ def check_short_consolidation(data):
         "pattern": "TIGHT CONSOLIDATION (8 DAILY CANDLES)",
         "contractions": [round(first_range, 2), round(second_range, 2)],
         "doji": found_candle,
+        "red_candles": int(red_candles),
         "doji_date": str(pd.Timestamp(found_date).date()),
     }
 
@@ -693,6 +709,7 @@ def check_stock(data, timeframe="1d"):
         "timeframe": "1d",
         "pattern": pattern["pattern"],
         "contractions": pattern["contractions"],
+        "red_candles": pattern["red_candles"],
         "history_rows": rows,
         "history_days": days,
     }, "matched"
