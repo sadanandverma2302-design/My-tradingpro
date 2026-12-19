@@ -14,7 +14,7 @@ import requests
 import yfinance as yf
 
 # ==========================================================
-# MY TRADING PRO - NSE + BSE DAILY TIGHT-BASE SCANNER
+# MY TRADING PRO - NSE DAILY TIGHT-BASE SCANNER
 # PRIOR UPTREND + 8-DAY CONSOLIDATION + GREEN BALANCED-WICK CANDLE
 # ==========================================================
 
@@ -55,12 +55,14 @@ SHORT_BASE_MAX_RANGE_PCT = 10.0
 
 # DOWNLOAD
 BATCH_SIZE = 40
-BSE_BATCH_SIZE = 10  # Smaller BSE batches isolate symbols that Yahoo cannot serve.
+BSE_BATCH_SIZE = 10  # Keep BSE requests small to reduce Yahoo Finance throttling.
 REQUEST_PAUSE_SECONDS = 2
+BSE_REQUEST_PAUSE_SECONDS = 5
 DOWNLOAD_RETRIES = 2
 DOWNLOAD_TIMEOUT = 60
 BSE_DOWNLOAD_RETRIES = 1
-BSE_DOWNLOAD_TIMEOUT = 30
+BSE_DOWNLOAD_TIMEOUT = 45
+BSE_RATE_LIMIT_COOLDOWN_SECONDS = 30
 
 logging.basicConfig(
     level=logging.INFO,
@@ -480,8 +482,8 @@ def get_ticker_data(prices, ticker):
 # YAHOO DOWNLOAD
 # ==========================================================
 
-def download_one_ticker(ticker, interval="1d"):
-    for attempt in range(DOWNLOAD_RETRIES + 1):
+def download_one_ticker(ticker, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOWNLOAD_TIMEOUT):
+    for attempt in range(retries + 1):
         try:
             raw = yf.download(
                 ticker,
@@ -490,7 +492,7 @@ def download_one_ticker(ticker, interval="1d"):
                 auto_adjust=True,
                 progress=False,
                 threads=False,
-                timeout=DOWNLOAD_TIMEOUT,
+                timeout=timeout,
             )
 
             cleaned = normalize_price_data(raw)
@@ -504,13 +506,13 @@ def download_one_ticker(ticker, interval="1d"):
                 ticker, attempt + 1, exc
             )
 
-        if attempt < DOWNLOAD_RETRIES:
+        if attempt < retries:
             time.sleep(2 * (attempt + 1))
 
     return None
 
 
-def download_batch(tickers, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOWNLOAD_TIMEOUT):
+def download_batch(tickers, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOWNLOAD_TIMEOUT, threads=True):
     for attempt in range(retries + 1):
         try:
             raw = yf.download(
@@ -520,7 +522,9 @@ def download_batch(tickers, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOW
                 group_by="ticker",
                 auto_adjust=True,
                 progress=False,
-                threads=True,
+                # BSE is deliberately sequential to avoid bursts of parallel
+                # requests that trigger Yahoo Finance rate limits.
+                threads=threads,
                 timeout=timeout,
             )
 
@@ -529,9 +533,14 @@ def download_batch(tickers, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOW
 
         except Exception as exc:
             log.warning("Batch attempt %d: %s", attempt + 1, exc)
+            if "ratelimit" in type(exc).__name__.lower() or "too many requests" in str(exc).lower():
+                if attempt < retries:
+                    log.warning("Yahoo rate limit detected; cooling down before retry")
+                    time.sleep(BSE_RATE_LIMIT_COOLDOWN_SECONDS)
+                    continue
 
         if attempt < retries:
-            time.sleep(2)
+            time.sleep(2 * (attempt + 1))
 
     return None
 
@@ -882,6 +891,7 @@ def scan_exchange(stocks, stats, timeframe="1d"):
                     batch_tickers, interval=timeframe,
                     retries=BSE_DOWNLOAD_RETRIES,
                     timeout=BSE_DOWNLOAD_TIMEOUT,
+                    threads=False,
                 )
             else:
                 raw = download_batch(batch_tickers, interval=timeframe)
@@ -892,9 +902,27 @@ def scan_exchange(stocks, stats, timeframe="1d"):
         if raw is None or raw.empty:
             stats["batch_errors"] += 1
             log.warning(
-                "%s batch %d-%d unavailable; skipping this batch and continuing",
+                "%s batch %d-%d unavailable; trying its symbols one by one",
                 exchange, offset + 1, offset + len(batch_tickers),
             )
+            if exchange == "BSE":
+                # Give Yahoo a cooldown after a failed batch, then make one
+                # sequential attempt per symbol. A failed symbol is skipped;
+                # the remaining symbols and later batches still get a chance.
+                time.sleep(BSE_RATE_LIMIT_COOLDOWN_SECONDS)
+                for stock in batch_stocks:
+                    try:
+                        data = download_one_ticker(
+                            stock["ticker"], interval=timeframe,
+                            retries=0, timeout=BSE_DOWNLOAD_TIMEOUT,
+                        )
+                        _process_one_stock(stock, data, stats, matches, timeframe)
+                    except Exception as exc:
+                        stats["batch_errors"] += 1
+                        log.warning("Skipping BSE symbol %s after individual error: %s", stock.get("ticker"), exc)
+                    time.sleep(2)
+            else:
+                stats["batch_errors"] += 1
             continue
 
         for stock in batch_stocks:
@@ -918,14 +946,15 @@ def scan_exchange(stocks, stats, timeframe="1d"):
                 )
 
         if offset + batch_size < len(tickers):
-            time.sleep(REQUEST_PAUSE_SECONDS)
+            pause = BSE_REQUEST_PAUSE_SECONDS if exchange == "BSE" else REQUEST_PAUSE_SECONDS
+            time.sleep(pause)
 
     return matches
 
 
 def format_report(matches, stats, scan_date):
     lines = [
-        "MY TRADING PRO - NSE + BSE DAILY TIGHT-BASE SCANNER",
+        "MY TRADING PRO - NSE DAILY TIGHT-BASE SCANNER",
         f"Scan date: {scan_date}",
         f"Latest market data: {max((m['latest_date'] for m in matches), default='See data-quality counters')}",
         f"Total instruments: {stats['total_instruments']}",
@@ -1038,14 +1067,13 @@ def run_weekly_scanner(nse_stocks, bse_stocks, scan_date):
 
 
 def main():
+    """Run the daily scanner on NSE only; BSE is intentionally disabled."""
     started = time.time()
     scan_date = today_ist().isoformat()
     stats = new_stats()
     all_matches = []
-    nse_stocks = None
-    bse_stocks = None
 
-    log.info("Starting NSE + BSE daily tight-base scanner")
+    log.info("Starting NSE-only daily tight-base scanner (BSE disabled)")
     try:
         nse_stocks = get_nse_stocks()
         all_matches.extend(scan_exchange(nse_stocks, stats, timeframe="1d"))
@@ -1053,14 +1081,6 @@ def main():
         log.exception("NSE daily scan failed: %s", exc)
         stats["batch_errors"] += 1
         stats["exchange_failures"].append(f"NSE: {exc}")
-
-    try:
-        bse_stocks = get_bse_stocks()
-        all_matches.extend(scan_exchange(bse_stocks, stats, timeframe="1d"))
-    except Exception as exc:
-        log.exception("BSE daily scan failed: %s", exc)
-        stats["batch_errors"] += 1
-        stats["exchange_failures"].append(f"BSE: {exc}")
 
     unique = {(item["exchange"], item["ticker"]): item for item in all_matches}
     all_matches = list(unique.values())
@@ -1075,7 +1095,7 @@ def main():
     log.info("Daily Telegram sent: %s", telegram_ok)
 
     elapsed = round(time.time() - started, 1)
-    log.info("All scans finished in %s seconds", elapsed)
+    log.info("NSE-only scan finished in %s seconds", elapsed)
 
 
 if __name__ == "__main__":
