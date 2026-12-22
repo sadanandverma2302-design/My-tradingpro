@@ -4,8 +4,6 @@ import os
 import time
 import json
 import logging
-import re
-import zipfile
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -25,11 +23,6 @@ NSE_URLS = [
     "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
 ]
 
-# BSE publishes the equity Scrip Master as SCRIP.ZIP.
-# The old /downloads1/Equity.csv endpoint returned HTTP 404.
-BSE_URLS = [
-    "https://www.bseindia.com/downloads/Help/file/scrip.zip",
-]
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -55,14 +48,10 @@ SHORT_BASE_MAX_RANGE_PCT = 10.0
 
 # DOWNLOAD
 BATCH_SIZE = 40
-BSE_BATCH_SIZE = 10  # Keep BSE requests small to reduce Yahoo Finance throttling.
 REQUEST_PAUSE_SECONDS = 2
-BSE_REQUEST_PAUSE_SECONDS = 5
 DOWNLOAD_RETRIES = 2
 DOWNLOAD_TIMEOUT = 60
-BSE_DOWNLOAD_RETRIES = 1
-BSE_DOWNLOAD_TIMEOUT = 45
-BSE_RATE_LIMIT_COOLDOWN_SECONDS = 30
+RATE_LIMIT_COOLDOWN_SECONDS = 30
 
 logging.basicConfig(
     level=logging.INFO,
@@ -171,225 +160,6 @@ def get_nse_stocks():
 
     log.info("NSE instruments: %d", len(stocks))
     return stocks
-
-
-# ==========================================================
-# BSE STOCK LIST
-# ==========================================================
-
-def _normalise_bse_columns(df):
-    """Normalize a BSE master table whether it has headers or positional fields."""
-    df = df.copy()
-    df.columns = [
-        re.sub(r"[^A-Z0-9]", "", str(c).strip().upper())
-        for c in df.columns
-    ]
-    return df
-
-
-def _read_bse_master_member(content, member_name):
-    """
-    Read one CSV/TXT member from BSE SCRIP.ZIP.
-
-    BSE's documented standard master starts with:
-    1 Scrip Code, 2 Instrument Code, 3 Group, 4 Scrip Name,
-    5 ISIN, 8 Security Type Flag, 60 Instrument Status,
-    64 Instrument Type.
-    """
-    last_error = None
-
-    for delimiter in ("|", ",", "\t"):
-        try:
-            table = pd.read_csv(
-                io.BytesIO(content),
-                sep=delimiter,
-                dtype=str,
-                header=None,
-                engine="python",
-                on_bad_lines="skip",
-                encoding_errors="replace",
-            )
-            if table.shape[1] >= 5 and not table.empty:
-                first_row = [
-                    re.sub(r"[^A-Z0-9]", "", str(v).strip().upper())
-                    for v in table.iloc[0, :min(8, table.shape[1])].tolist()
-                ]
-                header_tokens = {
-                    "SCRIPCODE", "SECURITYCODE", "INSTRUMENTCODE",
-                    "SECURITYID", "ISINCODE", "ISIN"
-                }
-
-                if any(token in header_tokens for token in first_row):
-                    table.columns = table.iloc[0].astype(str).tolist()
-                    table = table.iloc[1:].reset_index(drop=True)
-                    table = _normalise_bse_columns(table)
-                else:
-                    table = table.reset_index(drop=True)
-
-                return table
-        except Exception as exc:
-            last_error = exc
-
-    raise ValueError(
-        f"Cannot parse BSE master member {member_name}: {last_error}"
-    )
-
-
-def _column_by_names(df, names):
-    for name in names:
-        if name in df.columns:
-            return name
-    return None
-
-
-def get_bse_stocks():
-    session = make_session()
-    session.headers.update({
-        "Referer": "https://www.bseindia.com/",
-        "Accept": "application/zip,application/octet-stream,text/csv,*/*",
-    })
-
-    last_error = None
-    for url in BSE_URLS:
-        try:
-            response = session.get(url, timeout=60)
-            response.raise_for_status()
-
-            if not zipfile.is_zipfile(io.BytesIO(response.content)):
-                raise ValueError(
-                    "BSE Scrip Master response is not a ZIP archive"
-                )
-
-            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-                members = [
-                    name for name in archive.namelist()
-                    if not name.endswith("/")
-                    and name.lower().endswith((".csv", ".txt"))
-                ]
-                members.sort(
-                    key=lambda name: (
-                        0 if "scrip" in name.lower() else 1,
-                        name.lower()
-                    )
-                )
-
-                parsed = None
-                parse_errors = []
-
-                for member in members:
-                    try:
-                        content = archive.read(member)
-                        candidate = _read_bse_master_member(content, member)
-                        # Prefer the full BSE equity master (standard layout has
-                        # 64 fields). Do not accidentally accept a smaller
-                        # auxiliary CSV/TXT file from the same ZIP archive.
-                        if candidate.shape[1] >= 64:
-                            parsed = candidate
-                            log.info(
-                                "BSE master member selected: %s | rows: %d | columns: %d",
-                                member, len(candidate), candidate.shape[1]
-                            )
-                            break
-                    except Exception as exc:
-                        parse_errors.append(f"{member}: {exc}")
-
-                if parsed is None:
-                    raise ValueError(
-                        "No full BSE equity master (64+ columns) found in SCRIP.ZIP. "
-                        + "; ".join(parse_errors[:3])
-                    )
-
-            df = parsed
-
-            code_col = _column_by_names(
-                df, ["SCRIPCODE", "SECURITYCODE", "SCCODE"]
-            )
-            symbol_col = _column_by_names(
-                df, ["INSTRUMENTCODE", "SECURITYID", "SCRIPID", "SCNAME"]
-            )
-            isin_col = _column_by_names(df, ["ISINCODE", "ISIN"])
-            type_col = _column_by_names(
-                df, ["SECURITYTYPEFLAG", "SECURITYTYPE", "INSTRUMENTTYPEFLAG"]
-            )
-            status_col = _column_by_names(
-                df, ["INSTRUMENTSTATUSFLAG", "INSTRUMENTSTATUS", "STATUS"]
-            )
-            instrument_col = _column_by_names(df, ["INSTRUMENTTYPE"])
-
-            # Positional fields from BSE's standardised master format.
-            if code_col is None and df.shape[1] >= 1:
-                code_col = df.columns[0]
-            if symbol_col is None and df.shape[1] >= 2:
-                symbol_col = df.columns[1]
-            if isin_col is None and df.shape[1] >= 5:
-                isin_col = df.columns[4]
-            if type_col is None and df.shape[1] >= 8:
-                type_col = df.columns[7]
-            if status_col is None and df.shape[1] >= 60:
-                status_col = df.columns[59]
-            if instrument_col is None and df.shape[1] >= 64:
-                instrument_col = df.columns[63]
-
-            if not code_col or not symbol_col:
-                raise ValueError(
-                    "BSE master format changed; Scrip Code/Instrument Code "
-                    "columns could not be identified"
-                )
-
-            if type_col:
-                df = df[
-                    df[type_col].astype(str).str.strip().str.upper().isin(
-                        ["EQ", "E", "EQUITY"]
-                    )
-                ]
-            if status_col:
-                df = df[
-                    df[status_col].astype(str).str.strip().str.upper() == "A"
-                ]
-            if instrument_col:
-                df = df[
-                    df[instrument_col].astype(str).str.strip().str.upper()
-                    .isin(["E", "EQ", "EQUITY"])
-                ]
-
-            stocks = []
-            for _, row in df.iterrows():
-                code = clean_text(row.get(code_col))
-                symbol = clean_text(row.get(symbol_col))
-                isin = clean_text(row.get(isin_col)) if isin_col else ""
-
-                if code.endswith(".0") and code[:-2].isdigit():
-                    code = code[:-2]
-
-                if not code.isdigit() or not symbol:
-                    continue
-                if isin and not isin.upper().startswith("IN"):
-                    continue
-
-                stocks.append({
-                    "symbol": symbol,
-                    "ticker": code + ".BO",
-                    "exchange": "BSE",
-                    "isin": isin,
-                })
-
-            if len(stocks) < 100:
-                raise ValueError(
-                    f"BSE master parsed but only {len(stocks)} valid "
-                    "equity records were found; refusing an incomplete list"
-                )
-
-            unique = {item["ticker"]: item for item in stocks}
-            stocks = list(unique.values())
-
-            log.info("BSE instruments: %d (source: %s)", len(stocks), url)
-            return stocks
-
-        except Exception as exc:
-            last_error = exc
-            log.warning("BSE master download failed %s: %s", url, exc)
-
-    raise RuntimeError(str(last_error))
 
 
 # ==========================================================
@@ -522,8 +292,6 @@ def download_batch(tickers, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOW
                 group_by="ticker",
                 auto_adjust=True,
                 progress=False,
-                # BSE is deliberately sequential to avoid bursts of parallel
-                # requests that trigger Yahoo Finance rate limits.
                 threads=threads,
                 timeout=timeout,
             )
@@ -536,7 +304,7 @@ def download_batch(tickers, interval="1d", retries=DOWNLOAD_RETRIES, timeout=DOW
             if "ratelimit" in type(exc).__name__.lower() or "too many requests" in str(exc).lower():
                 if attempt < retries:
                     log.warning("Yahoo rate limit detected; cooling down before retry")
-                    time.sleep(BSE_RATE_LIMIT_COOLDOWN_SECONDS)
+                    time.sleep(RATE_LIMIT_COOLDOWN_SECONDS)
                     continue
 
         if attempt < retries:
@@ -663,13 +431,9 @@ def check_short_consolidation(data):
     if red_candles > 4:
         return None
 
-    found_candle = None
-    found_date = None
-    for idx, candle in base.iloc[::-1].iterrows():
-        found = check_green_doji(candle)
-        if found:
-            found_candle, found_date = found, idx
-            break
+    # Signal must be the latest completed daily candle after market close.
+    found_date = base.index[-1]
+    found_candle = check_green_doji(base.iloc[-1])
     if found_candle is None:
         return None
     return {
@@ -689,9 +453,19 @@ def check_pattern(data):
 
 
 def check_stock(data, timeframe="1d"):
-    """Apply the agreed completed daily-candle scanner conditions."""
+    """Apply conditions only to a completed daily candle (after NSE close)."""
     if timeframe != "1d":
         return None, "unsupported_timeframe"
+    if data is None or data.empty:
+        return None, "insufficient_history"
+
+    # Yahoo may expose today's still-forming daily bar before the NSE close.
+    # Keep today's bar only after 15:45 IST, allowing a short data-finalization buffer.
+    now_ist = datetime.now(IST)
+    today = now_ist.date()
+    if data.index[-1].date() == today and now_ist.hour * 60 + now_ist.minute < 15 * 60 + 45:
+        data = data.iloc[:-1]
+
     if data is None or len(data) < MIN_HISTORY_ROWS:
         return None, "insufficient_history"
     fresh, latest_date, age = check_freshness(data)
@@ -811,21 +585,19 @@ def split_telegram_text(message, limit=3900):
 
 
 # ==========================================================
-# SCANNER ENGINE
+# SCANNER ENGINE - NSE DAILY ONLY
 # ==========================================================
 
 def new_stats():
     return {
         "total_instruments": 0,
         "technical_matches": 0,
-        "final_matches": 0,
         "market_cap_rejected": 0,
         "market_cap_unavailable": 0,
         "missing_data": 0,
         "stale_data": 0,
         "insufficient_history": 0,
         "batch_errors": 0,
-        "doji_rejected": 0,
         "52w_high_rejected": 0,
         "momentum_rejected": 0,
         "consolidation_rejected": 0,
@@ -836,119 +608,70 @@ def new_stats():
 def increment_rejection(stats, reason):
     if reason in stats:
         stats[reason] += 1
-    elif reason == "stale_data":
-        stats["stale_data"] += 1
-    elif reason == "insufficient_history":
-        stats["insufficient_history"] += 1
 
 
-def _process_one_stock(stock, data, stats, matches, timeframe="1d"):
-    """Process one symbol without allowing a bad row to stop its exchange scan."""
+def process_stock(stock, data, stats, matches):
     if data is None:
         stats["missing_data"] += 1
         return
-
-    result, reason = check_stock(data, timeframe=timeframe)
+    result, reason = check_stock(data, timeframe="1d")
     if result is None:
         increment_rejection(stats, reason)
         return
-
     stats["technical_matches"] += 1
     if not apply_market_cap(stock, result, stats):
         return
-
     result.update({
         "symbol": stock["symbol"],
         "ticker": stock["ticker"],
-        "exchange": stock["exchange"],
+        "exchange": "NSE",
     })
     matches.append(result)
 
 
-def scan_exchange(stocks, stats, timeframe="1d"):
-    """Scan in batches. For BSE, skip unavailable symbols and continue."""
+def scan_nse(stocks, stats):
+    """Scan NSE EQ stocks in daily batches."""
     matches = []
-    stats["total_instruments"] += len(stocks)
-    if not stocks:
-        return matches
+    stats["total_instruments"] = len(stocks)
+    tickers = [stock["ticker"] for stock in stocks]
 
-    exchange = stocks[0].get("exchange", "exchange")
-    batch_size = BSE_BATCH_SIZE if exchange == "BSE" else BATCH_SIZE
-    tickers = [s["ticker"] for s in stocks]
-
-    for offset in range(0, len(tickers), batch_size):
-        batch_stocks = stocks[offset:offset + batch_size]
-        batch_tickers = [s["ticker"] for s in batch_stocks]
+    for offset in range(0, len(tickers), BATCH_SIZE):
+        batch_stocks = stocks[offset:offset + BATCH_SIZE]
+        batch_tickers = [stock["ticker"] for stock in batch_stocks]
         log.info(
-            "Downloading %s batch %d-%d of %d",
-            exchange, offset + 1,
-            min(offset + len(batch_tickers), len(tickers)), len(tickers),
+            "Downloading NSE batch %d-%d of %d",
+            offset + 1, min(offset + len(batch_tickers), len(tickers)), len(tickers)
         )
-
         try:
-            if exchange == "BSE":
-                raw = download_batch(
-                    batch_tickers, interval=timeframe,
-                    retries=BSE_DOWNLOAD_RETRIES,
-                    timeout=BSE_DOWNLOAD_TIMEOUT,
-                    threads=False,
-                )
-            else:
-                raw = download_batch(batch_tickers, interval=timeframe)
+            raw = download_batch(batch_tickers, interval="1d")
         except Exception as exc:
             raw = None
-            log.exception("%s batch download raised an error: %s", exchange, exc)
+            log.exception("NSE batch download failed: %s", exc)
 
         if raw is None or raw.empty:
             stats["batch_errors"] += 1
-            log.warning(
-                "%s batch %d-%d unavailable; trying its symbols one by one",
-                exchange, offset + 1, offset + len(batch_tickers),
-            )
-            if exchange == "BSE":
-                # Give Yahoo a cooldown after a failed batch, then make one
-                # sequential attempt per symbol. A failed symbol is skipped;
-                # the remaining symbols and later batches still get a chance.
-                time.sleep(BSE_RATE_LIMIT_COOLDOWN_SECONDS)
-                for stock in batch_stocks:
-                    try:
-                        data = download_one_ticker(
-                            stock["ticker"], interval=timeframe,
-                            retries=0, timeout=BSE_DOWNLOAD_TIMEOUT,
-                        )
-                        _process_one_stock(stock, data, stats, matches, timeframe)
-                    except Exception as exc:
-                        stats["batch_errors"] += 1
-                        log.warning("Skipping BSE symbol %s after individual error: %s", stock.get("ticker"), exc)
-                    time.sleep(2)
-            else:
-                stats["batch_errors"] += 1
+            log.warning("NSE batch unavailable; trying symbols individually")
+            for stock in batch_stocks:
+                try:
+                    data = download_one_ticker(stock["ticker"], interval="1d")
+                    process_stock(stock, data, stats, matches)
+                except Exception as exc:
+                    stats["batch_errors"] += 1
+                    log.warning("Skipping %s after download error: %s", stock["ticker"], exc)
             continue
 
         for stock in batch_stocks:
             try:
                 data = get_ticker_data(raw, stock["ticker"])
                 if data is None:
-                    if exchange == "BSE":
-                        # Do not let one unavailable BSE symbol trigger a long
-                        # individual retry loop or stop the remaining scan.
-                        stats["missing_data"] += 1
-                        log.info("Skipping unavailable BSE symbol: %s", stock["ticker"])
-                        continue
-                    log.warning("No batch data for %s; trying individual download", stock["ticker"])
-                    data = download_one_ticker(stock["ticker"], interval=timeframe)
-                _process_one_stock(stock, data, stats, matches, timeframe)
+                    data = download_one_ticker(stock["ticker"], interval="1d")
+                process_stock(stock, data, stats, matches)
             except Exception as exc:
                 stats["batch_errors"] += 1
-                log.exception(
-                    "Symbol processing failed for %s: %s",
-                    stock.get("ticker", "unknown"), exc,
-                )
+                log.exception("Symbol processing failed for %s: %s", stock["ticker"], exc)
 
-        if offset + batch_size < len(tickers):
-            pause = BSE_REQUEST_PAUSE_SECONDS if exchange == "BSE" else REQUEST_PAUSE_SECONDS
-            time.sleep(pause)
-
+        if offset + BATCH_SIZE < len(tickers):
+            time.sleep(REQUEST_PAUSE_SECONDS)
     return matches
 
 
@@ -956,8 +679,7 @@ def format_report(matches, stats, scan_date):
     lines = [
         "MY TRADING PRO - NSE DAILY TIGHT-BASE SCANNER",
         f"Scan date: {scan_date}",
-        f"Latest market data: {max((m['latest_date'] for m in matches), default='See data-quality counters')}",
-        f"Total instruments: {stats['total_instruments']}",
+        f"Total NSE instruments: {stats['total_instruments']}",
         f"Final matches: {len(matches)}",
         f"Technical matches: {stats['technical_matches']}",
         f"Market-cap rejected: {stats['market_cap_rejected']}",
@@ -968,125 +690,56 @@ def format_report(matches, stats, scan_date):
         f"Batch errors: {stats['batch_errors']}",
         "",
     ]
-
-    if stats.get("exchange_failures"):
-        lines.append("EXCHANGE WARNINGS:")
-        lines.extend(f"Exchange error: {failure}" for failure in stats["exchange_failures"])
+    if stats["exchange_failures"]:
+        lines.append("NSE SCAN WARNING:")
+        lines.extend(f"Error: {failure}" for failure in stats["exchange_failures"])
         lines.append("")
 
     if not matches:
-        if stats.get("exchange_failures") or stats["total_instruments"] == 0:
-            lines.append("SCAN INCOMPLETE - exchange data/list retrieval failed; this is not a confirmed zero-match result.")
+        if stats["exchange_failures"] or stats["total_instruments"] == 0:
+            lines.append("SCAN INCOMPLETE - NSE list/data retrieval failed; zero-stock result is not confirmed.")
         else:
-            lines.append("NO MATCH FOUND TODAY - 0 stocks passed all scanner conditions.")
+            lines.append("ZERO STOCK - Aaj koi bhi stock saari scanner conditions pass nahi kar saka.")
         return "\n".join(lines)
 
-    for index, item in enumerate(matches, 1):
-        cap_text = "Unavailable" if item["market_cap_cr"] is None else f"₹{item['market_cap_cr']:,.0f} Cr"
-        contractions = " > ".join(f"{x:.2f}%" for x in item["contractions"])
-        lines.extend([
-            f"{index}. {item['exchange']} {item['symbol']} ({item['ticker']})",
-            f"Close: {item['close']} | Market cap: {cap_text}",
-            f"52W high gap: {item['high_gap_pct']}% | {item['doji_type']} | Wick balance: {item['wick_balance_pct']}%",
-            f"Prior uptrend: {item['prior_uptrend_pct']}% | Timeframe: DAILY",
-            f"Pattern: {item['pattern']} | Doji date: {item['doji_date']}",
-            f"Contraction ranges: {contractions}",
-            f"Data date: {item['latest_date']}",
-            "",
-        ])
-    return "\n".join(lines)
-
-
-
-def format_weekly_report(matches, stats, scan_date):
-    lines = [
-        "MY TRADING PRO - NSE + BSE WEEKLY SCANNER",
-        f"Scan date: {scan_date}",
-        f"Total instruments: {stats['total_instruments']}",
-        f"Final matches: {len(matches)}",
-        f"Technical matches: {stats['technical_matches']}",
-        f"Market-cap rejected: {stats['market_cap_rejected']}",
-        f"Market-cap unavailable: {stats['market_cap_unavailable']}",
-        f"Missing data: {stats['missing_data']}",
-        f"Stale data: {stats['stale_data']}",
-        f"Batch errors: {stats['batch_errors']}",
-        "",
-    ]
-    if not matches:
-        if stats.get("exchange_failures") or stats["total_instruments"] == 0:
-            lines.append("WEEKLY SCAN INCOMPLETE - exchange data/list retrieval failed.")
-            lines.extend(f"Exchange error: {x}" for x in stats.get("exchange_failures", []))
-        else:
-            lines.append("NO MATCH FOUND - 0 weekly stocks passed all conditions.")
-        return "\n".join(lines)
+    lines.append("MATCHED STOCKS:")
     for index, item in enumerate(matches, 1):
         cap_text = f"₹{item['market_cap_cr']:,.0f} Cr"
+        contractions = " > ".join(f"{value:.2f}%" for value in item["contractions"])
         lines.extend([
-            f"{index}. {item['exchange']} {item['symbol']} ({item['ticker']})",
-            f"Weekly close: {item['close']} | Market cap: {cap_text}",
-            f"52W high gap: {item['high_gap_pct']}% | {item['doji_type']} | Wick balance: {item['wick_balance_pct']}%",
-            f"Pattern: {item['pattern']} | Doji week: {item['doji_date']}",
-            f"Contraction ranges: {' > '.join(f'{x:.2f}%' for x in item['contractions'])}",
-            f"Weekly data date: {item['latest_date']}",
+            f"{index}. NSE {item['symbol']} ({item['ticker']})",
+            f"Close: {item['close']} | Market cap: {cap_text}",
+            f"52W high gap: {item['high_gap_pct']}%",
+            f"Signal candle: GREEN BALANCED-WICK | Wick balance: {item['wick_balance_pct']}%",
+            f"Prior uptrend: {item['prior_uptrend_pct']}% | Timeframe: DAILY",
+            f"Pattern: {item['pattern']} | Signal date: {item['doji_date']}",
+            f"Contraction ranges: {contractions} | Red candles: {item['red_candles']}/8",
+            f"Completed market data date: {item['latest_date']}",
             "",
         ])
     return "\n".join(lines)
-
-
-def run_weekly_scanner(nse_stocks, bse_stocks, scan_date):
-    """Run the independent weekly timeframe scan on Friday only."""
-    if today_ist().weekday() != 4:
-        log.info("Weekly scanner skipped: today is not Friday")
-        return
-    stats = new_stats()
-    matches = []
-    log.info("Starting Friday NSE + BSE weekly scanner")
-    if nse_stocks is None:
-        stats["exchange_failures"].append("NSE: stock list unavailable")
-    if bse_stocks is None:
-        stats["exchange_failures"].append("BSE: stock list unavailable")
-    for exchange_name, stocks in (("NSE", nse_stocks), ("BSE", bse_stocks)):
-        if stocks is None:
-            continue
-        try:
-            matches.extend(scan_exchange(stocks, stats, timeframe="1wk"))
-        except Exception as exc:
-            log.exception("Weekly %s scan failed: %s", exchange_name, exc)
-            stats["batch_errors"] += 1
-            stats["exchange_failures"].append(f"{exchange_name}: {exc}")
-    unique = {(x["exchange"], x["ticker"]): x for x in matches}
-    matches = list(unique.values())
-    report = format_weekly_report(matches, stats, scan_date)
-    log.info("\n%s", report)
-    telegram_ok = True
-    for part in split_telegram_text(report):
-        if not send_telegram_message(part):
-            telegram_ok = False
-            break
-    log.info("Weekly scanner finished | Telegram sent: %s", telegram_ok)
 
 
 def main():
-    """Run the daily scanner on NSE only; BSE is intentionally disabled."""
     started = time.time()
     scan_date = today_ist().isoformat()
     stats = new_stats()
-    all_matches = []
+    matches = []
 
-    log.info("Starting NSE-only daily tight-base scanner (BSE disabled)")
+    log.info("Starting NSE-only DAILY scanner.")
     try:
         nse_stocks = get_nse_stocks()
-        all_matches.extend(scan_exchange(nse_stocks, stats, timeframe="1d"))
+        matches = scan_nse(nse_stocks, stats)
     except Exception as exc:
         log.exception("NSE daily scan failed: %s", exc)
         stats["batch_errors"] += 1
         stats["exchange_failures"].append(f"NSE: {exc}")
 
-    unique = {(item["exchange"], item["ticker"]): item for item in all_matches}
-    all_matches = list(unique.values())
-    stats["final_matches"] = len(all_matches)
-    report = format_report(all_matches, stats, scan_date)
+    unique = {item["ticker"]: item for item in matches}
+    matches = list(unique.values())
+    report = format_report(matches, stats, scan_date)
     log.info("\n%s", report)
+
     telegram_ok = True
     for part in split_telegram_text(report):
         if not send_telegram_message(part):
@@ -1095,7 +748,7 @@ def main():
     log.info("Daily Telegram sent: %s", telegram_ok)
 
     elapsed = round(time.time() - started, 1)
-    log.info("NSE-only scan finished in %s seconds", elapsed)
+    log.info("NSE-only daily scan finished in %s seconds", elapsed)
 
 
 if __name__ == "__main__":
