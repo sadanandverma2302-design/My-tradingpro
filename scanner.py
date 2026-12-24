@@ -13,7 +13,7 @@ import yfinance as yf
 
 # ==========================================================
 # MY TRADING PRO - NSE DAILY TIGHT-BASE SCANNER
-# PRIOR UPTREND + 8-DAY CONSOLIDATION + GREEN BALANCED-WICK CANDLE
+# 25% PRIOR UPTREND + 8-DAY TIGHT BASE + 40% VOLUME DRY-UP + ACCEPTED GREEN SIGNAL
 # ==========================================================
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -44,7 +44,11 @@ HIGH_DISTANCE_LIMIT = 15.0
 
 # SHORT CONSOLIDATION
 SHORT_BASE_DAYS = 8
-SHORT_BASE_MAX_RANGE_PCT = 10.0
+SHORT_BASE_MAX_RANGE_PCT = 8.0
+MIN_UPTREND_PCT = 25.0
+VOLUME_LOOKBACK_DAYS = 20
+VOLUME_DRYUP_MAX_RATIO = 0.60  # base volume <= 60% of prior 20-day average
+WICK_BALANCE_MIN_PCT = 70.0
 
 # DOWNLOAD
 BATCH_SIZE = 40
@@ -347,29 +351,58 @@ def check_history(data):
 
 
 # ==========================================================
-# GREEN DOJI - THREE BODY SIZES
+# ACCEPTED GREEN SIGNAL CANDLES (10-TYPE CLASSIFICATION)
 # ==========================================================
 
-
-def check_green_doji(candle):
-    """Green candle with approximately balanced upper and lower wicks; no body-size cutoff."""
+def check_signal_candle(candle):
+    """Classify the agreed green candle types. Types 5 and 6 are rejected."""
     op, hi, lo, close = map(float, (
         candle["Open"], candle["High"], candle["Low"], candle["Close"]
     ))
-    if close <= op or hi <= lo:
+    full_range = hi - lo
+    if full_range <= 0 or close <= op:
         return None
-    upper_wick = hi - close
-    lower_wick = op - lo
-    if min(upper_wick, lower_wick) <= 0:
+
+    body = close - op
+    upper = max(0.0, hi - close)
+    lower = max(0.0, op - lo)
+    body_pct = body / full_range * 100.0
+    upper_pct = upper / full_range * 100.0
+    lower_pct = lower / full_range * 100.0
+    wick_balance = (min(upper, lower) / max(upper, lower) * 100.0) if max(upper, lower) > 0 else 0.0
+
+    # Dragonfly (#5) and Gravestone (#6): one-sided long wick / missing opposite wick.
+    if (upper_pct <= 5.0 and lower_pct >= 35.0) or (lower_pct <= 5.0 and upper_pct >= 35.0):
         return None
-    wick_ratio = min(upper_wick, lower_wick) / max(upper_wick, lower_wick)
-    if wick_ratio < 0.70:
+
+    # #10: wide green body candle (explicitly accepted by the user).
+    if body_pct >= 50.0:
+        candle_type, priority = "10 - WIDE BODY GREEN CANDLE", "ACCEPT"
+    # #1: classic tiny-body doji with balanced, non-dominant shadows.
+    elif body_pct <= 5.0 and upper_pct >= 5.0 and lower_pct >= 5.0 and wick_balance >= WICK_BALANCE_MIN_PCT and max(upper_pct, lower_pct) <= 45.0:
+        candle_type, priority = "1 - CLASSIC DOJI", "BEST"
+    # #2: compact short doji; very short and balanced shadows.
+    elif body_pct <= 10.0 and upper_pct <= 25.0 and lower_pct <= 25.0 and wick_balance >= WICK_BALANCE_MIN_PCT:
+        candle_type, priority = "2 - SHORT / COMPACT DOJI", "BEST"
+    # #4, #7, #8: long/balanced two-sided wick variants accepted.
+    elif body_pct <= 15.0 and upper_pct >= 30.0 and lower_pct >= 30.0 and wick_balance >= WICK_BALANCE_MIN_PCT:
+        candle_type, priority = "4/7/8 - LONG / BALANCED WICK DOJI", "ACCEPT"
+    # #3: somewhat larger small-body candle with balanced shadows.
+    elif body_pct <= 25.0 and upper_pct > 0 and lower_pct > 0 and wick_balance >= WICK_BALANCE_MIN_PCT:
+        candle_type, priority = "3 - SMALL BODY DOJI", "ACCEPT"
+    # #9: small spinning-top style green candle.
+    elif body_pct <= 35.0 and upper_pct >= 10.0 and lower_pct >= 10.0 and wick_balance >= WICK_BALANCE_MIN_PCT:
+        candle_type, priority = "9 - SMALL SPINNING TOP", "ACCEPT"
+    else:
         return None
-    body_pct = abs(close - op) / (hi - lo) * 100.0
+
     return {
-        "type": "GREEN CANDLE WITH BALANCED WICKS",
+        "type": candle_type,
+        "priority": priority,
         "body_pct": round(body_pct, 2),
-        "wick_balance_pct": round(wick_ratio * 100.0, 1),
+        "upper_wick_pct": round(upper_pct, 2),
+        "lower_wick_pct": round(lower_pct, 2),
+        "wick_balance_pct": round(wick_balance, 1),
     }
 
 
@@ -388,16 +421,20 @@ def check_52_week_high(data, lookback=252):
 
 
 def check_momentum(data, timeframe="1d"):
-    """Require a prior uptrend; no EMA or ATR filter."""
+    """Require at least 25% rise over the 100 sessions before the 8-day base."""
     close = data["Close"].astype(float)
-    if timeframe == "1d":
-        if len(data) < 151 or float(close.iloc[-51]) <= float(close.iloc[-151]):
-            return None
-        change = (float(close.iloc[-51]) / float(close.iloc[-151]) - 1.0) * 100.0
-    else:
-        if len(data) < 41 or float(close.iloc[-21]) <= float(close.iloc[-41]):
-            return None
-        change = (float(close.iloc[-21]) / float(close.iloc[-41]) - 1.0) * 100.0
+    # The final 8 sessions are reserved for the base; compare closes before it.
+    end_idx = len(close) - SHORT_BASE_DAYS - 1
+    start_idx = end_idx - 100
+    if start_idx < 0:
+        return None
+    old_close = float(close.iloc[start_idx])
+    recent_close = float(close.iloc[end_idx])
+    if old_close <= 0:
+        return None
+    change = (recent_close / old_close - 1.0) * 100.0
+    if change < MIN_UPTREND_PCT:
+        return None
     return {"prior_uptrend_pct": round(change, 2)}
 
 
@@ -410,10 +447,14 @@ def _range_pct(segment):
 
 
 def check_short_consolidation(data):
-    """8-session tight base; narrowing second half; green balanced-wick candle inside base."""
-    if len(data) < SHORT_BASE_DAYS + 20:
+    """8-session tight base, contracting range, volume dry-up and accepted final candle."""
+    required = SHORT_BASE_DAYS + VOLUME_LOOKBACK_DAYS + 110
+    if len(data) < required:
         return None
+
     base = data.iloc[-SHORT_BASE_DAYS:]
+    prior_volume = data["Volume"].iloc[-(SHORT_BASE_DAYS + VOLUME_LOOKBACK_DAYS):-SHORT_BASE_DAYS].astype(float)
+    base_volume = base["Volume"].astype(float)
     first_half, second_half = base.iloc[:4], base.iloc[4:]
     total_range = _range_pct(base)
     first_range = _range_pct(first_half)
@@ -423,27 +464,34 @@ def check_short_consolidation(data):
     if total_range > SHORT_BASE_MAX_RANGE_PCT or second_range >= first_range:
         return None
 
-    # Allow up to 4 red candles in the 8-session base.
-    # The selected signal candle must still be a green balanced-wick candle.
-    red_candles = (
-        base["Close"].astype(float) < base["Open"].astype(float)
-    ).sum()
+    # Permit up to four red sessions inside the base; final signal must be green.
+    red_candles = (base["Close"].astype(float) < base["Open"].astype(float)).sum()
     if red_candles > 4:
         return None
 
-    # Signal must be the latest completed daily candle after market close.
-    found_date = base.index[-1]
-    found_candle = check_green_doji(base.iloc[-1])
-    if found_candle is None:
+    prior_avg_volume = float(prior_volume.mean())
+    base_avg_volume = float(base_volume.mean())
+    if prior_avg_volume <= 0:
         return None
+    volume_ratio = base_avg_volume / prior_avg_volume
+    if volume_ratio > VOLUME_DRYUP_MAX_RATIO:
+        return None
+
+    signal = check_signal_candle(base.iloc[-1])
+    if signal is None:
+        return None
+
     return {
         "pattern": "TIGHT CONSOLIDATION (8 DAILY CANDLES)",
         "contractions": [round(first_range, 2), round(second_range, 2)],
-        "doji": found_candle,
+        "signal": signal,
         "red_candles": int(red_candles),
-        "doji_date": str(pd.Timestamp(found_date).date()),
+        "signal_date": str(pd.Timestamp(base.index[-1]).date()),
+        "base_range_pct": round(total_range, 2),
+        "base_avg_volume": round(base_avg_volume, 0),
+        "prior_avg_volume": round(prior_avg_volume, 0),
+        "volume_dryup_pct": round((1.0 - volume_ratio) * 100.0, 1),
     }
-
 
 
 def check_pattern(data):
@@ -483,13 +531,30 @@ def check_stock(data, timeframe="1d"):
     pattern = check_pattern(data)
     if not pattern:
         return None, "consolidation_rejected"
+    # ATR(14) is reported for context only; it is not a pass/fail filter.
+    prev_close = data["Close"].shift(1)
+    true_range = pd.concat([
+        data["High"] - data["Low"],
+        (data["High"] - prev_close).abs(),
+        (data["Low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    atr14 = float(true_range.rolling(14).mean().iloc[-1])
+
     return {
         "latest_date": str(latest_date),
         "close": round(float(data["Close"].iloc[-1]), 2),
-        "doji_type": pattern["doji"]["type"],
-        "doji_body_pct": pattern["doji"]["body_pct"],
-        "wick_balance_pct": pattern["doji"]["wick_balance_pct"],
-        "doji_date": pattern["doji_date"],
+        "atr14": round(atr14, 2),
+        "signal_type": pattern["signal"]["type"],
+        "signal_priority": pattern["signal"]["priority"],
+        "body_pct": pattern["signal"]["body_pct"],
+        "upper_wick_pct": pattern["signal"]["upper_wick_pct"],
+        "lower_wick_pct": pattern["signal"]["lower_wick_pct"],
+        "wick_balance_pct": pattern["signal"]["wick_balance_pct"],
+        "signal_date": pattern["signal_date"],
+        "base_range_pct": pattern["base_range_pct"],
+        "volume_dryup_pct": pattern["volume_dryup_pct"],
+        "base_avg_volume": pattern["base_avg_volume"],
+        "prior_avg_volume": pattern["prior_avg_volume"],
         "high_gap_pct": high_gap,
         "prior_uptrend_pct": momentum["prior_uptrend_pct"],
         "timeframe": "1d",
@@ -709,11 +774,13 @@ def format_report(matches, stats, scan_date):
         lines.extend([
             f"{index}. NSE {item['symbol']} ({item['ticker']})",
             f"Close: {item['close']} | Market cap: {cap_text}",
-            f"52W high gap: {item['high_gap_pct']}%",
-            f"Signal candle: GREEN BALANCED-WICK | Wick balance: {item['wick_balance_pct']}%",
-            f"Prior uptrend: {item['prior_uptrend_pct']}% | Timeframe: DAILY",
-            f"Pattern: {item['pattern']} | Signal date: {item['doji_date']}",
-            f"Contraction ranges: {contractions} | Red candles: {item['red_candles']}/8",
+            f"52W high gap: {item['high_gap_pct']}% | ATR(14): {item['atr14']}",
+            f"Signal candle: {item['signal_type']} ({item['signal_priority']})",
+            f"Body: {item['body_pct']}% | Upper wick: {item['upper_wick_pct']}% | Lower wick: {item['lower_wick_pct']}%",
+            f"Wick balance: {item['wick_balance_pct']}% | Prior uptrend: {item['prior_uptrend_pct']}%",
+            f"Pattern: {item['pattern']} | Signal date: {item['signal_date']}",
+            f"Base range: {item['base_range_pct']}% | Contraction ranges: {contractions} | Red candles: {item['red_candles']}/8",
+            f"Volume dry-up: {item['volume_dryup_pct']}% | Base avg: {item['base_avg_volume']} | Prior avg: {item['prior_avg_volume']}",
             f"Completed market data date: {item['latest_date']}",
             "",
         ])
