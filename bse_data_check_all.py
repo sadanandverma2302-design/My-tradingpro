@@ -278,7 +278,7 @@ def make_output(df, stats):
             "First Data Date": best["first"],
             "Latest Data Date": best["latest"],
             "Result": result,
-            "Ticker Candidates Checked": "; ".join(x["ticker"] for x in candidates),
+            "Ticker Candidates Checked": "; ".join(x[0] for x in candidates),
             "Candidate Details": " | ".join(
                 f'{x["ticker"]}: {x["rows"]} rows'
                 + (f', first {x["first"]}' if x["first"] else "")
@@ -401,4 +401,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
