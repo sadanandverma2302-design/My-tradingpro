@@ -12,11 +12,13 @@ import requests
 import yfinance as yf
 
 # ==========================================================
-# MY TRADING PRO - NSE DAILY TIGHT-BASE SCANNER
+# MY TRADING PRO - NSE + BSE DAILY TIGHT-BASE SCANNER
 # 25% PRIOR UPTREND + 8-DAY TIGHT BASE + 40% VOLUME DRY-UP + ACCEPTED GREEN SIGNAL
 # ==========================================================
 
 IST = ZoneInfo("Asia/Kolkata")
+
+BSE_PASS_FILE = "BSE_PASS_3Y_stocks.csv"
 
 NSE_URLS = [
     "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
@@ -163,6 +165,47 @@ def get_nse_stocks():
         raise ValueError("NSE stock list empty")
 
     log.info("NSE instruments: %d", len(stocks))
+    return stocks
+
+
+def get_bse_stocks():
+    """Load BSE symbols whose Yahoo Finance .BO mapping passed the 3Y audit."""
+    path = BSE_PASS_FILE
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"Missing {path}. Keep BSE_PASS_3Y_stocks.csv in the repository root."
+        )
+
+    df = pd.read_csv(path, dtype=str).fillna("")
+    required = {"Security Code", "Company", "Security Id", "Working Ticker", "Result"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"BSE validation file missing columns: {sorted(missing)}")
+
+    df["Result"] = df["Result"].astype(str).str.strip().str.upper()
+    df = df[df["Result"] == "PASS_3Y_CHECK"].copy()
+    df["Working Ticker"] = df["Working Ticker"].astype(str).str.strip().str.upper()
+    df = df[df["Working Ticker"].str.endswith(".BO")]
+    df = df.drop_duplicates(subset=["Working Ticker"]).reset_index(drop=True)
+
+    stocks = []
+    for _, row in df.iterrows():
+        ticker = clean_text(row.get("Working Ticker"))
+        if not ticker:
+            continue
+        security_id = clean_text(row.get("Security Id"))
+        stocks.append({
+            "symbol": security_id or clean_text(row.get("Security Code")),
+            "ticker": ticker,
+            "exchange": "BSE",
+            "isin": "",
+            "company": clean_text(row.get("Company")),
+        })
+
+    if not stocks:
+        raise ValueError("BSE validated ticker list is empty")
+
+    log.info("BSE validated instruments: %d", len(stocks))
     return stocks
 
 
@@ -656,6 +699,8 @@ def split_telegram_text(message, limit=3900):
 def new_stats():
     return {
         "total_instruments": 0,
+        "nse_instruments": 0,
+        "bse_instruments": 0,
         "technical_matches": 0,
         "market_cap_rejected": 0,
         "market_cap_unavailable": 0,
@@ -694,28 +739,29 @@ def process_stock(stock, data, stats, matches):
     matches.append(result)
 
 
-def scan_nse(stocks, stats):
-    """Scan NSE EQ stocks in daily batches."""
+def scan_exchange(stocks, stats, exchange):
+    """Scan one exchange in daily batches; an exchange failure won't stop the other."""
     matches = []
-    stats["total_instruments"] = len(stocks)
+    stats["total_instruments"] += len(stocks)
+    stats[f"{exchange.lower()}_instruments"] = len(stocks)
     tickers = [stock["ticker"] for stock in stocks]
 
     for offset in range(0, len(tickers), BATCH_SIZE):
         batch_stocks = stocks[offset:offset + BATCH_SIZE]
         batch_tickers = [stock["ticker"] for stock in batch_stocks]
         log.info(
-            "Downloading NSE batch %d-%d of %d",
-            offset + 1, min(offset + len(batch_tickers), len(tickers)), len(tickers)
+            "Downloading %s batch %d-%d of %d",
+            exchange, offset + 1, min(offset + len(batch_tickers), len(tickers)), len(tickers)
         )
         try:
             raw = download_batch(batch_tickers, interval="1d")
         except Exception as exc:
             raw = None
-            log.exception("NSE batch download failed: %s", exc)
+            log.exception("%s batch download failed: %s", exchange, exc)
 
         if raw is None or raw.empty:
             stats["batch_errors"] += 1
-            log.warning("NSE batch unavailable; trying symbols individually")
+            log.warning("%s batch unavailable; trying symbols individually", exchange)
             for stock in batch_stocks:
                 try:
                     data = download_one_ticker(stock["ticker"], interval="1d")
@@ -733,18 +779,21 @@ def scan_nse(stocks, stats):
                 process_stock(stock, data, stats, matches)
             except Exception as exc:
                 stats["batch_errors"] += 1
-                log.exception("Symbol processing failed for %s: %s", stock["ticker"], exc)
+                log.exception("%s symbol processing failed for %s: %s", exchange, stock["ticker"], exc)
 
         if offset + BATCH_SIZE < len(tickers):
             time.sleep(REQUEST_PAUSE_SECONDS)
     return matches
 
 
+
 def format_report(matches, stats, scan_date):
     lines = [
-        "MY TRADING PRO - NSE DAILY TIGHT-BASE SCANNER",
+        "MY TRADING PRO - NSE + BSE DAILY TIGHT-BASE SCANNER",
         f"Scan date: {scan_date}",
-        f"Total NSE instruments: {stats['total_instruments']}",
+        f"NSE instruments: {stats['nse_instruments']}",
+        f"BSE instruments: {stats['bse_instruments']}",
+        f"Total instruments: {stats['total_instruments']}",
         f"Final matches: {len(matches)}",
         f"Technical matches: {stats['technical_matches']}",
         f"Market-cap rejected: {stats['market_cap_rejected']}",
@@ -793,14 +842,24 @@ def main():
     stats = new_stats()
     matches = []
 
-    log.info("Starting NSE-only DAILY scanner.")
+    log.info("Starting NSE + BSE DAILY scanner.")
+
+    # Exchanges are isolated: a BSE list/data error must not cancel the NSE scan.
     try:
         nse_stocks = get_nse_stocks()
-        matches = scan_nse(nse_stocks, stats)
+        matches.extend(scan_exchange(nse_stocks, stats, "NSE"))
     except Exception as exc:
         log.exception("NSE daily scan failed: %s", exc)
         stats["batch_errors"] += 1
         stats["exchange_failures"].append(f"NSE: {exc}")
+
+    try:
+        bse_stocks = get_bse_stocks()
+        matches.extend(scan_exchange(bse_stocks, stats, "BSE"))
+    except Exception as exc:
+        log.exception("BSE daily scan failed: %s", exc)
+        stats["batch_errors"] += 1
+        stats["exchange_failures"].append(f"BSE: {exc}")
 
     unique = {item["ticker"]: item for item in matches}
     matches = list(unique.values())
@@ -815,7 +874,7 @@ def main():
     log.info("Daily Telegram sent: %s", telegram_ok)
 
     elapsed = round(time.time() - started, 1)
-    log.info("NSE-only daily scan finished in %s seconds", elapsed)
+    log.info("NSE + BSE daily scan finished in %s seconds", elapsed)
 
 
 if __name__ == "__main__":
