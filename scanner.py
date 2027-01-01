@@ -490,10 +490,10 @@ def _range_pct(segment):
 
 
 def check_short_consolidation(data):
-    """8-session tight base, contracting range, volume dry-up and accepted final candle."""
+    """8-session tight base; return a precise rejection reason for diagnostics."""
     required = SHORT_BASE_DAYS + VOLUME_LOOKBACK_DAYS + 110
     if len(data) < required:
-        return None
+        return None, "insufficient_history"
 
     base = data.iloc[-SHORT_BASE_DAYS:]
     prior_volume = data["Volume"].iloc[-(SHORT_BASE_DAYS + VOLUME_LOOKBACK_DAYS):-SHORT_BASE_DAYS].astype(float)
@@ -503,26 +503,27 @@ def check_short_consolidation(data):
     first_range = _range_pct(first_half)
     second_range = _range_pct(second_half)
     if total_range is None or first_range is None or second_range is None:
-        return None
-    if total_range > SHORT_BASE_MAX_RANGE_PCT or second_range >= first_range:
-        return None
+        return None, "base_range_invalid"
+    if total_range > SHORT_BASE_MAX_RANGE_PCT:
+        return None, "base_range_rejected"
+    if second_range >= first_range:
+        return None, "contraction_rejected"
 
-    # Permit up to four red sessions inside the base; final signal must be green.
     red_candles = (base["Close"].astype(float) < base["Open"].astype(float)).sum()
     if red_candles > 4:
-        return None
+        return None, "red_candles_rejected"
 
     prior_avg_volume = float(prior_volume.mean())
     base_avg_volume = float(base_volume.mean())
     if prior_avg_volume <= 0:
-        return None
+        return None, "volume_data_invalid"
     volume_ratio = base_avg_volume / prior_avg_volume
     if volume_ratio > VOLUME_DRYUP_MAX_RATIO:
-        return None
+        return None, "volume_dryup_rejected"
 
     signal = check_signal_candle(base.iloc[-1])
     if signal is None:
-        return None
+        return None, "signal_candle_rejected"
 
     return {
         "pattern": "TIGHT CONSOLIDATION (8 DAILY CANDLES)",
@@ -534,7 +535,7 @@ def check_short_consolidation(data):
         "base_avg_volume": round(base_avg_volume, 0),
         "prior_avg_volume": round(prior_avg_volume, 0),
         "volume_dryup_pct": round((1.0 - volume_ratio) * 100.0, 1),
-    }
+    }, "matched"
 
 
 def check_pattern(data):
@@ -571,9 +572,9 @@ def check_stock(data, timeframe="1d"):
     momentum = check_momentum(data, timeframe="1d")
     if not momentum:
         return None, "momentum_rejected"
-    pattern = check_pattern(data)
+    pattern, pattern_reason = check_pattern(data)
     if not pattern:
-        return None, "consolidation_rejected"
+        return None, pattern_reason
     # ATR(14) is reported for context only; it is not a pass/fail filter.
     prev_close = data["Close"].shift(1)
     true_range = pd.concat([
@@ -693,7 +694,7 @@ def split_telegram_text(message, limit=3900):
 
 
 # ==========================================================
-# SCANNER ENGINE - NSE DAILY ONLY
+# SCANNER ENGINE - NSE + BSE DAILY
 # ==========================================================
 
 def new_stats():
@@ -711,6 +712,13 @@ def new_stats():
         "52w_high_rejected": 0,
         "momentum_rejected": 0,
         "consolidation_rejected": 0,
+        "base_range_rejected": 0,
+        "contraction_rejected": 0,
+        "red_candles_rejected": 0,
+        "volume_dryup_rejected": 0,
+        "signal_candle_rejected": 0,
+        "base_range_invalid": 0,
+        "volume_data_invalid": 0,
         "exchange_failures": [],
     }
 
@@ -734,7 +742,7 @@ def process_stock(stock, data, stats, matches):
     result.update({
         "symbol": stock["symbol"],
         "ticker": stock["ticker"],
-        "exchange": "NSE",
+        "exchange": stock.get("exchange", "UNKNOWN"),
     })
     matches.append(result)
 
@@ -796,6 +804,14 @@ def format_report(matches, stats, scan_date):
         f"Total instruments: {stats['total_instruments']}",
         f"Final matches: {len(matches)}",
         f"Technical matches: {stats['technical_matches']}",
+        "REJECTION BREAKDOWN:",
+        f"52-week high rejected: {stats['52w_high_rejected']}",
+        f"Prior uptrend rejected: {stats['momentum_rejected']}",
+        f"Base range too wide: {stats['base_range_rejected']}",
+        f"Contraction not tight enough: {stats['contraction_rejected']}",
+        f"Too many red candles: {stats['red_candles_rejected']}",
+        f"Volume dry-up failed: {stats['volume_dryup_rejected']}",
+        f"Signal candle rejected: {stats['signal_candle_rejected']}",
         f"Market-cap rejected: {stats['market_cap_rejected']}",
         f"Market-cap unavailable: {stats['market_cap_unavailable']}",
         f"Missing data: {stats['missing_data']}",
@@ -805,7 +821,7 @@ def format_report(matches, stats, scan_date):
         "",
     ]
     if stats["exchange_failures"]:
-        lines.append("NSE SCAN WARNING:")
+        lines.append("EXCHANGE SCAN WARNING:")
         lines.extend(f"Error: {failure}" for failure in stats["exchange_failures"])
         lines.append("")
 
@@ -821,7 +837,7 @@ def format_report(matches, stats, scan_date):
         cap_text = f"₹{item['market_cap_cr']:,.0f} Cr"
         contractions = " > ".join(f"{value:.2f}%" for value in item["contractions"])
         lines.extend([
-            f"{index}. NSE {item['symbol']} ({item['ticker']})",
+            f"{index}. {item['exchange']} {item['symbol']} ({item['ticker']})",
             f"Close: {item['close']} | Market cap: {cap_text}",
             f"52W high gap: {item['high_gap_pct']}% | ATR(14): {item['atr14']}",
             f"Signal candle: {item['signal_type']} ({item['signal_priority']})",
